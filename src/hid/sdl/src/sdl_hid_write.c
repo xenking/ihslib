@@ -82,6 +82,18 @@ static void HandleSetPlayerIndex(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte)
 
 int IHS_HIDDeviceSDLWrite(IHS_HIDDevice *device, const uint8_t *data, size_t dataLen) {
     IHS_HIDDeviceSDL *sdl = (IHS_HIDDeviceSDL *) device;
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 18)
+    if (sdl->tritonNativeMode && sdl->rawHid != NULL) {
+        int rc = SDL_hid_write(sdl->rawHid, data, dataLen);
+        sdl->rawIoLogCount++;
+        if (rc < 0 || sdl->rawIoLogCount <= 40 || sdl->rawIoLogCount % 100 == 0) {
+            IHS_HIDDeviceLog(device, rc < 0 ? IHS_LogLevelWarn : IHS_LogLevelInfo, "HID.SDL",
+                             "Native Triton Write(len=%zu report=0x%02x) => %d total=%u",
+                             dataLen, dataLen > 0 ? data[0] : 0, rc, sdl->rawIoLogCount);
+        }
+        return rc >= 0 ? 0 : -1;
+    }
+#endif
     if (dataLen < sizeof(WriteCommand)) {
         return -1;
     }

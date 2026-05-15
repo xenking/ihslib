@@ -30,7 +30,25 @@
 static int CompareDeviceByJoystickID(const SDL_JoystickID *id, const IHS_HIDDevice **deviceListPtr);
 
 IHS_HIDManagedDevice *IHS_HIDManagerDeviceByJoystickID(IHS_HIDManager *manager, SDL_JoystickID joystickId) {
-    return IHS_HIDManagerFindDevice(manager, (IHS_HIDDeviceComparator) CompareDeviceByJoystickID, &joystickId);
+    IHS_HIDManagedDevice *fallback = NULL;
+    IHS_HIDManagedDevice *primary = NULL;
+
+    for (size_t i = 0, j = manager->devices.size; i < j; ++i) {
+        IHS_HIDManagedDevice *managed = IHS_ArrayListGet(&manager->devices, i);
+        if (CompareDeviceByJoystickID(&joystickId, (const IHS_HIDDevice **) &managed->device) != 0) {
+            continue;
+        }
+        if (fallback == NULL) {
+            fallback = managed;
+        }
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 18)
+        IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
+        if (primary == NULL && IHS_HIDDeviceSDLIsNativeTritonPrimaryInterface(device)) {
+            primary = managed;
+        }
+#endif
+    }
+    return primary != NULL ? primary : fallback;
 }
 
 static int CompareDeviceByJoystickID(const SDL_JoystickID *id, const IHS_HIDDevice **deviceListPtr) {

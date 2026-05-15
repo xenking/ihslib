@@ -26,6 +26,7 @@
 #include "ihslib/hid/sdl.h"
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -57,6 +58,8 @@ static IHS_Enumeration *ProviderEnumerate(IHS_HIDProvider *provider);
 
 static void ProviderDeviceInfo(IHS_HIDProvider *provider, IHS_Enumeration *enumeration,
                                IHS_HIDDeviceInfo *info);
+
+static int ParseVirtualInterfaceNumber(const char *pathSuffix);
 
 static const IHS_HIDProviderClass ProviderClass = {
         .alloc = ProviderAlloc,
@@ -115,7 +118,12 @@ static IHS_HIDDevice *ProviderOpenDevice(IHS_HIDProvider *provider, const char *
     char *endptr = NULL;
     const char *begin = &path[6];
     SDL_JoystickID instanceId = (int) strtol(begin, &endptr, 10);
+    int tritonInterfaceNumber;
     if (endptr == begin) {
+        return NULL;
+    }
+    tritonInterfaceNumber = ParseVirtualInterfaceNumber(endptr);
+    if (tritonInterfaceNumber == 0) {
         return NULL;
     }
     SDL_GameController *controller = NULL;
@@ -142,7 +150,7 @@ static IHS_HIDDevice *ProviderOpenDevice(IHS_HIDProvider *provider, const char *
     if (controller == NULL) {
         return NULL;
     }
-    return IHS_HIDDeviceSDLCreate(provider, controller, sdlProvider->managed);
+    return IHS_HIDDeviceSDLCreate(provider, controller, sdlProvider->managed, tritonInterfaceNumber);
 }
 
 static bool ProviderHasChange(IHS_HIDProvider *provider) {
@@ -166,4 +174,23 @@ static void ProviderDeviceInfo(IHS_HIDProvider *provider, IHS_Enumeration *enume
                                IHS_HIDDeviceInfo *info) {
     (void) provider;
     IHS_HIDDeviceSDLEnumerationGetInfo(enumeration, info);
+}
+
+static int ParseVirtualInterfaceNumber(const char *pathSuffix) {
+    if (pathSuffix == NULL || pathSuffix[0] == '\0') {
+        return -1;
+    }
+    if (strcmp(pathSuffix, "/child") == 0) {
+        return IHS_SDL_TRITON_CHILD_INTERFACE_NUMBER;
+    }
+    if (strncmp(pathSuffix, "/if", 3) != 0) {
+        return 0;
+    }
+    const char *begin = pathSuffix + 3;
+    char *endptr = NULL;
+    long value = strtol(begin, &endptr, 10);
+    if (endptr == begin || *endptr != '\0' || value < 0 || value > INT32_MAX) {
+        return 0;
+    }
+    return (int) value;
 }

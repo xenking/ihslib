@@ -48,6 +48,7 @@ typedef struct IHS_SessionChannelVideo {
         uint16_t lastFrameId;
         uint16_t frameCounter;
         uint64_t waitingKeyFrame;
+        uint64_t lastDecoderKeyFrameRequest;
         bool frameStarted;
         bool frameFinished;
     } states;
@@ -307,7 +308,7 @@ static void DiscardPending(IHS_SessionChannelVideo *channel) {
     size_t clearedCount = IHS_VideoPartialFramesClear(&channel->frame.partial);
     if (clearedCount > 0) {
         IHS_SessionLog(((IHS_SessionChannel *) channel)->session, IHS_LogLevelWarn, "Video",
-                       "%u partial frames was cleared", clearedCount);
+                       "%zu partial frames was cleared", clearedCount);
     }
     channel->frame.flags = 0;
     channel->frame.reserved1 = 0;
@@ -342,8 +343,16 @@ static void SubmitFrame(IHS_SessionChannel *channel, IHS_Buffer *data, IHS_Strea
     void *context = session->callbackContexts.video;
     IHS_StreamVideoSubmitResult result = callbacks->submit(session, data, flags, context);
     if (result == IHS_StreamVideoSubmitReportLost) {
-        IHS_SessionLog(session, IHS_LogLevelInfo, "Video", "Decoder reported frame lost.");
-        IHS_SessionChannelDataLost(channel);
+        IHS_SessionChannelVideo *videoCh = (IHS_SessionChannelVideo *) channel;
+        const uint64_t now = IHS_TimerNow();
+        if (videoCh->states.lastDecoderKeyFrameRequest == 0 ||
+            now - videoCh->states.lastDecoderKeyFrameRequest >= 1000) {
+            IHS_SessionLog(session, IHS_LogLevelInfo, "Video", "Decoder requested keyframe.");
+            IHS_SessionChannelDataLost(channel);
+            videoCh->states.lastDecoderKeyFrameRequest = now;
+        } else {
+            IHS_SessionLog(session, IHS_LogLevelDebug, "Video", "Decoder keyframe request throttled.");
+        }
     } else if (result == IHS_StreamVideoSubmitError) {
         IHS_SessionLog(session, IHS_LogLevelError, "Video", "Decoder reported unrecoverable error.");
         IHS_SessionDisconnect(session);

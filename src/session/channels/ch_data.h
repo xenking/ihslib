@@ -49,6 +49,7 @@ typedef struct IHS_SessionChannelData {
     IHS_Mutex *lock;
 
     uint32_t lastPacketTimestamp;
+    uint32_t overflowCount;
 } IHS_SessionChannelData;
 
 typedef struct IHS_SessionChannelDataClass {

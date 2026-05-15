@@ -41,7 +41,12 @@ int main() {
     assert(IHS_HIDReportSDLSetButton(&report, SDL_CONTROLLER_BUTTON_DPAD_RIGHT, false));
 
     assert(!IHS_HIDReportSDLSetAxis(&report, SDL_CONTROLLER_AXIS_MAX, 0));
+    assert(!IHS_HIDReportSDLSetAxis(&report, SDL_CONTROLLER_AXIS_LEFTX, 1000));
     assert(IHS_HIDReportSDLSetAxis(&report, SDL_CONTROLLER_AXIS_LEFTX, INT16_MAX));
+
+    float accel[] = {1.0f, 0.0f, -1.0f};
+    assert(IHS_HIDReportSDLSetAccel(&report, accel));
+    assert(report.accel[0] != 0);
 
     return 0;
 }

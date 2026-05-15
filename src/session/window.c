@@ -83,9 +83,9 @@ bool IHS_SessionPacketsWindowAdd(IHS_SessionPacketsWindow *window, IHS_SessionPa
     if (tailOffset < 0 && -tailOffset > IHS_SessionPacketsWindowSize(window)) {
         return true;
     }
-    /* Not sure why but the offset is significantly larger than window capacity. Ignore it reset */
+    /* Packet id jumped too far to preserve the current sparse window. Let the data channel reset/recover. */
     if (tailOffset > window->capacity) {
-        return true;
+        return false;
     }
     /* Large offset means overflow, abort processing and hangup */
     if (tailOffset > (int) IHS_SessionPacketsWindowAvailable(window)) {
@@ -152,6 +152,18 @@ bool IHS_SessionPacketsWindowPoll(IHS_SessionPacketsWindow *window, IHS_SessionF
         window->head.pos = window->head.pos % window->capacity;
     }
     return true;
+}
+
+void IHS_SessionPacketsWindowReset(IHS_SessionPacketsWindow *window) {
+    for (int i = 0, j = window->capacity; i < j; i++) {
+        if (!FrameItemIsUsed(&window->data[i])) {
+            continue;
+        }
+        FrameItemRecycle(&window->data[i]);
+    }
+    window->head.pos = 0;
+    window->tail.pos = -1;
+    window->tail.id = 0;
 }
 
 uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint32_t diff) {

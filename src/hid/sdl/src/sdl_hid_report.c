@@ -26,6 +26,7 @@
 #include "sdl_hid_report.h"
 
 #define clamp(x, a, b) (((x) < (a)) ? (a) : (((x) > (b)) ? (b) : (x)))
+#define IHS_SDL_AXIS_DEADZONE 2000
 
 static float RemapValClamped(float val, float A, float B, float C, float D);
 
@@ -56,6 +57,9 @@ bool IHS_HIDReportSDLSetAxis(IHS_HIDStateSDL *report, SDL_GameControllerAxis axi
     if (axis < 0 || axis >= 6) {
         return false;
     }
+    if (value > -IHS_SDL_AXIS_DEADZONE && value < IHS_SDL_AXIS_DEADZONE) {
+        value = 0;
+    }
     int16_t prev = report->axes[axis];
     report->axes[axis] = value;
     return prev != value;
@@ -68,7 +72,7 @@ bool IHS_HIDReportSDLSetAccel(IHS_HIDStateSDL *report, const float accel[3]) {
         if (report->accel[i] == newValue) {
             continue;
         }
-        report->gyro[i] = newValue;
+        report->accel[i] = newValue;
         changed = true;
     }
     return changed;

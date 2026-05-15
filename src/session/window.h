@@ -45,6 +45,8 @@ bool IHS_SessionPacketsWindowAdd(IHS_SessionPacketsWindow *window, IHS_SessionPa
 
 bool IHS_SessionPacketsWindowPoll(IHS_SessionPacketsWindow *window, IHS_SessionFrame *frame);
 
+void IHS_SessionPacketsWindowReset(IHS_SessionPacketsWindow *window);
+
 /**
  * Discard all frames with timestamp difference between tail larger than `diff`
  * @param window

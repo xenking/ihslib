@@ -33,6 +33,12 @@
 #include "protobuf/pb_utils.h"
 #include "protobuf/discovery.pb-c.h"
 
+static const int32_t IHS_DEFAULT_VIDEO_WIDTH = 3840;
+static const int32_t IHS_DEFAULT_VIDEO_HEIGHT = 2160;
+static const int32_t IHS_DEFAULT_MAX_BITRATE_KBPS = 60000;
+static const uint32_t IHS_DEFAULT_REFRESH_NUMERATOR = 60000;
+static const uint32_t IHS_DEFAULT_REFRESH_DENOMINATOR = 1000;
+
 static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationInitMsg *message, uint16_t packetId);
 
 static void OnNegotiationSetConfig(IHS_SessionChannel *channel, const CNegotiationSetConfigMsg *message,
@@ -65,13 +71,13 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
     IHS_SessionConfig ihsConf = {
             .enableAudio = true,
             .enableHevc = false,
-            .maxBitrateKbps = 0,
-            .quality = k_EStreamQualityBalanced,
+            .maxBitrateKbps = IHS_DEFAULT_MAX_BITRATE_KBPS,
+            .quality = k_EStreamQualityBeautiful,
             .audioChannels = 2,
-            .videoWidth = 1920,
-            .videoHeight = 1080,
-            .maxFramerateNumerator = 5994,
-            .maxFramerateDenominator = 100,
+            .videoWidth = IHS_DEFAULT_VIDEO_WIDTH,
+            .videoHeight = IHS_DEFAULT_VIDEO_HEIGHT,
+            .maxFramerateNumerator = IHS_DEFAULT_REFRESH_NUMERATOR,
+            .maxFramerateDenominator = IHS_DEFAULT_REFRESH_DENOMINATOR,
     };
 
     IHS_Session *session = channel->session;
@@ -149,6 +155,11 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
     if (ihsConf.enableHevc) {
         PROTOBUF_C_SET_VALUE(clientConfig, enable_video_hevc, true);
     }
+    IHS_SessionLog(session, IHS_LogLevelInfo, "Negotiation",
+                   "Client caps max=%dx%d@%.02f bitrate=%d quality=%d hevc=%d",
+                   ihsConf.videoWidth, ihsConf.videoHeight,
+                   (float) ihsConf.maxFramerateNumerator / (float) ihsConf.maxFramerateDenominator,
+                   ihsConf.maxBitrateKbps, ihsConf.quality, ihsConf.enableHevc);
 
     clientConfig.controller_overlay_hotkey = "auto";
 
@@ -159,7 +170,7 @@ static void OnNegotiationInit(IHS_SessionChannel *channel, const CNegotiationIni
                              "\t\"LogicalCPUCount\"\t\"1\"\n\t\"SystemRAM\"\t\t\"263\"\n"
                              "\t\"VideoVendorID\"\t\"0\"\n\t\"VideoDeviceID\"\t\"0\"\n"
                              "\t\"VideoRevision\"\t\"0\"\n\t\"VideoRAM\"\t\t\"0\"\n"
-                             "\t\"VideoDisplayX\"\t\"1920\"\n\t\"VideoDisplayY\"\t\"1080\"\n"
+                             "\t\"VideoDisplayX\"\t\"3840\"\n\t\"VideoDisplayY\"\t\"2160\"\n"
                              "\t\"VideoDisplayNameID\"\t\"JN-MD133BFHDR\"\n}\n";
     PROTOBUF_C_SET_VALUE(clientCaps, system_can_suspend, true);
     PROTOBUF_C_SET_VALUE(clientCaps, maximum_decode_bitrate_kbps, (int32_t) negotiatedBitrate);

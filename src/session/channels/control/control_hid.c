@@ -34,7 +34,10 @@
 
 #include "ihs_enumeration.h"
 
+#include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manager, const CHIDMessageToRemote *message);
 
@@ -73,6 +76,14 @@ static void InfoFromHID(CHIDDeviceInfo *info, const IHS_HIDDeviceInfo *hid);
 static void SendRequestResponse(IHS_SessionChannel *channel, CHIDMessageFromRemote__RequestResponse *response);
 
 static void SendRequestCodeResponse(IHS_SessionChannel *channel, uint32_t requestId, int result);
+
+static bool ShouldUseGenericRemoteIdentity(uint32_t vendorId, uint32_t productId);
+
+static uint32_t RemoteHIDProductId(uint32_t vendorId, uint32_t productId);
+
+static bool IsValveTritonProduct(uint32_t productId);
+
+static bool HIDDebugFlagEnabled(const char *envName, const char *path);
 
 void IHS_SessionChannelControlOnHIDMsg(IHS_SessionChannel *channel, const CHIDMessageToRemote *message) {
     IHS_HIDManager *manager = channel->session->hidManager;
@@ -151,7 +162,7 @@ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {
     CHIDDeviceInfo *allDevices = NULL, **allDevicePointers = NULL;
     int numAllDevices = 0;
 
-    IHS_SessionLog(session, IHS_LogLevelDebug, "HID", "Start enumerate device. Number of providers: %u",
+    IHS_SessionLog(session, IHS_LogLevelDebug, "HID", "Start enumerate device. Number of providers: %zu",
                    manager->providers.size);
 
     for (int pi = 0, ps = (int) manager->providers.size; pi < ps; pi++) {
@@ -164,8 +175,14 @@ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {
                 IHS_HIDDeviceInfo hid = { NULL };
                 IHS_HIDProviderDeviceInfo(provider, e, &hid);
                 InfoFromHID(&allDevices[numAllDevices], &hid);
-                IHS_SessionLog(session, IHS_LogLevelDebug, "HID", "Device found: %s, id=%04x:%04x, name=%s", hid.path,
-                               hid.vendor_id, hid.product_id, hid.product_string);
+                IHS_SessionLog(session, IHS_LogLevelInfo, "HID",
+                               "Device found: path=%s physical=%04x:%04x advertised=%04x:%04x if=%d name=%s",
+                               hid.path, hid.vendor_id, hid.product_id,
+                               allDevices[numAllDevices].has_vendor_id ? allDevices[numAllDevices].vendor_id : 0,
+                               allDevices[numAllDevices].has_product_id ? allDevices[numAllDevices].product_id : 0,
+                               allDevices[numAllDevices].has_interface_number ?
+                               allDevices[numAllDevices].interface_number : -1,
+                               allDevices[numAllDevices].product_string);
                 numAllDevices++;
             }
         }
@@ -188,6 +205,8 @@ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {
     }
     if (allDevices != NULL) {
         for (int di = 0; di < numAllDevices; di++) {
+            free(allDevices[di].manufacturer_string);
+            free(allDevices[di].serial_number);
             free(allDevices[di].product_string);
             free(allDevices[di].path);
         }
@@ -225,6 +244,34 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
 
         IHS_SessionChannel *channel = IHS_SessionChannelForType(session, IHS_SessionChannelTypeControl);
         ret = IHS_SessionChannelControlSendHIDMsg(channel, &outMessage);
+        static size_t inputReportLogCount = 0;
+        inputReportLogCount++;
+        if (!ret || inputReportLogCount <= 20 || inputReportLogCount % 100 == 0) {
+            const char *kind = "empty";
+            size_t firstLen = 0;
+            uint32_t firstDevice = 0;
+            IHS_HIDDeviceReportMessage *firstDeviceReport =
+                    session->hidManager->inputReports.size > 0
+                            ? *(IHS_HIDDeviceReportMessage **) IHS_ArrayListGet(&session->hidManager->inputReports, 0)
+                            : NULL;
+            if (firstDeviceReport != NULL) {
+                firstDevice = firstDeviceReport->device;
+                if (firstDeviceReport->n_reports > 0) {
+                    CHIDDeviceInputReport *firstReport = firstDeviceReport->reports[0];
+                    if (firstReport->has_full_report) {
+                        kind = "full";
+                        firstLen = firstReport->full_report.len;
+                    } else if (firstReport->has_delta_report) {
+                        kind = "delta";
+                        firstLen = firstReport->delta_report.len;
+                    }
+                }
+            }
+            IHS_SessionLog(session, IHS_LogLevelInfo, "HID",
+                           "Send input reports devices=%zu ret=%d total=%zu first_device=%u first_kind=%s first_len=%zu",
+                           session->hidManager->inputReports.size, ret, inputReportLogCount, firstDevice, kind,
+                           firstLen);
+        }
     }
 
     // Reset reports & unlock all devices
@@ -252,7 +299,7 @@ static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manage
     PROTOBUF_C_SET_VALUE(response, request_id, message->request_id);
     PROTOBUF_C_SET_VALUE(response, result, managed->id);
     SendRequestResponse(channel, &response);
-    IHS_SessionLog(channel->session, IHS_LogLevelDebug, "HID", "Message %u: Open(path=%s, product_string=%s) => id=%u",
+    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID", "Message %u: Open(path=%s, product_string=%s) => id=%u",
                    message->request_id, cmd->info->path, cmd->info->product_string, managed->id);
 }
 
@@ -278,8 +325,14 @@ static void HandleDeviceWrite(IHS_SessionChannel *channel, IHS_HIDManager *manag
         return;
     }
     int ret = IHS_HIDDeviceWrite(managed->device, cmd->data.data, cmd->data.len);
-    IHS_SessionLog(channel->session, IHS_LogLevelVerbose, "HID", "Message %u: Write(id=%u) => %d", message->request_id,
-                   cmd->device, ret);
+    static size_t writeLogCount = 0;
+    writeLogCount++;
+    if (ret != 0 || writeLogCount <= 40 || writeLogCount % 100 == 0) {
+        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                       "Message %u: Write(id=%u len=%zu report=0x%02x) => %d total=%zu",
+                       message->request_id, cmd->device, cmd->data.len,
+                       cmd->data.len > 0 ? cmd->data.data[0] : 0, ret, writeLogCount);
+    }
 }
 
 static void HandleDeviceRead(IHS_SessionChannel *channel, IHS_HIDManager *manager, const CHIDMessageToRemote *message) {
@@ -296,23 +349,41 @@ static void HandleDeviceRead(IHS_SessionChannel *channel, IHS_HIDManager *manage
 
     CHIDMessageFromRemote__RequestResponse response = CHIDMESSAGE_FROM_REMOTE__REQUEST_RESPONSE__INIT;
     PROTOBUF_C_SET_VALUE(response, request_id, message->request_id);
-    PROTOBUF_C_SET_VALUE(response, result, result);
+    PROTOBUF_C_SET_VALUE(response, result, result == 0 ? (int32_t) str.size : result);
     if (result == 0) {
         response.has_data = true;
         response.data.data = IHS_BufferPointer(&str);
         response.data.len = str.size;
     }
-    IHS_SessionLog(channel->session, IHS_LogLevelVerbose, "HID", "Message %u: Read(id=%u) => ret=%d, %u byte(s)",
-                   message->request_id, cmd->device, response.result, response.data.len);
+    static size_t readLogCount = 0;
+    readLogCount++;
+    if (result != 0 || readLogCount <= 40 || readLogCount % 100 == 0) {
+        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                       "Message %u: Read(id=%u length=%u timeout=%d) => ret=%d, %zu byte(s) total=%zu",
+                       message->request_id, cmd->device, cmd->length, cmd->timeout_ms, response.result,
+                       response.data.len, readLogCount);
+    }
     SendRequestResponse(channel, &response);
 }
 
 static void HandleDeviceSendFeatureReport(IHS_SessionChannel *channel, IHS_HIDManager *manager,
                                           const CHIDMessageToRemote *message) {
-    (void) channel;
     CHIDMessageToRemote__DeviceSendFeatureReport *cmd = message->device_send_feature_report;
     IHS_HIDManagedDevice *managed = IHS_HIDManagerFindDeviceByID(manager, cmd->device);
-    IHS_HIDDeviceSendFeatureReport(managed->device, cmd->data.data, cmd->data.len);
+    if (managed == NULL) {
+        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                       "Message %u: SendFeatureReport(id=%u) => (no device)", message->request_id, cmd->device);
+        return;
+    }
+    int ret = IHS_HIDDeviceSendFeatureReport(managed->device, cmd->data.data, cmd->data.len);
+    static size_t sendFeatureLogCount = 0;
+    sendFeatureLogCount++;
+    if (ret != 0 || sendFeatureLogCount <= 40 || sendFeatureLogCount % 100 == 0) {
+        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                       "Message %u: SendFeatureReport(id=%u len=%zu report=0x%02x) => %d total=%zu",
+                       message->request_id, cmd->device, cmd->data.len,
+                       cmd->data.len > 0 ? cmd->data.data[0] : 0, ret, sendFeatureLogCount);
+    }
 }
 
 static void HandleDeviceGetFeatureReport(IHS_SessionChannel *channel, IHS_HIDManager *manager,
@@ -334,16 +405,28 @@ static void HandleDeviceGetFeatureReport(IHS_SessionChannel *channel, IHS_HIDMan
 
     CHIDMessageFromRemote__RequestResponse response = CHIDMESSAGE_FROM_REMOTE__REQUEST_RESPONSE__INIT;
     PROTOBUF_C_SET_VALUE(response, request_id, message->request_id);
-    PROTOBUF_C_SET_VALUE(response, result, result);
+    /*
+     * Steam's hidapi callers use hid_get_feature_report() semantics: success
+     * returns the number of bytes copied, not just 0. Returning 0 with a valid
+     * data blob makes SDL's Steam controller ResetSteamController() fail
+     * `buf[2] > res` and retry/mark the controller zombie.
+     */
+    PROTOBUF_C_SET_VALUE(response, result, result == 0 ? (int32_t) str.size : result);
     if (result == 0) {
         response.has_data = true;
         response.data.data = IHS_BufferPointer(&str);
         response.data.len = str.size;
     }
     SendRequestResponse(channel, &response);
-    IHS_SessionLog(channel->session, IHS_LogLevelVerbose, "HID",
-                   "Message %u: GetFeatureReport(id=%u) => ret=%d, %u byte(s)",
-                   message->request_id, cmd->device, response.result, response.data.len);
+    static size_t getFeatureLogCount = 0;
+    getFeatureLogCount++;
+    if (result != 0 || getFeatureLogCount <= 40 || getFeatureLogCount % 100 == 0) {
+        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                       "Message %u: GetFeatureReport(id=%u report=0x%02x length=%u) => ret=%d, %zu byte(s) total=%zu",
+                       message->request_id, cmd->device,
+                       cmd->report_number.len > 0 ? cmd->report_number.data[0] : 0, cmd->length,
+                       response.result, response.data.len, getFeatureLogCount);
+    }
     IHS_BufferClear(&str, true);
 }
 
@@ -444,6 +527,8 @@ static void HandleDeviceStartInputReports(IHS_SessionChannel *channel, IHS_HIDMa
     }
 
     IHS_HIDReportHolderSetReportLength(&managed->reportHolder, cmd->length);
+    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                   "Message %u: StartInputReports(id=%u length=%u)", message->request_id, cmd->device, cmd->length);
     if (IHS_HIDDeviceStartInputReports(managed->device, cmd->length) == 0) {
         // Here we assume this managed has generated one full report, and send it right away.
         // This design may require change later...
@@ -498,22 +583,110 @@ static void SendRequestCodeResponse(IHS_SessionChannel *channel, uint32_t reques
     SendRequestResponse(channel, &response);
 }
 
+static bool ShouldUseGenericRemoteIdentity(uint32_t vendorId, uint32_t productId) {
+    /*
+     * Native Triton path is enabled: expose the real Valve VID/PID so Steam
+     * host uses the Steam Controller 2 receiver protocol. Generic identity was
+     * only a diagnostic fallback for the old synthetic SDL report path.
+     */
+    (void) vendorId;
+    (void) productId;
+    return false;
+#if 0
+    if (vendorId != 0x28de) {
+        return false;
+    }
+    switch (productId) {
+        case 0x1302:
+        case 0x1303:
+        case 0x1304:
+        case 0x1305:
+            return true;
+        default:
+            return false;
+    }
+#endif
+}
+
+static uint32_t RemoteHIDProductId(uint32_t vendorId, uint32_t productId) {
+    if (vendorId != 0x28de) {
+        return productId;
+    }
+    if (!HIDDebugFlagEnabled("IHSPLAY_TRITON_ADVERTISE_CHILD",
+                             "/tmp/ihsplay-triton-advertise-child")) {
+        return productId;
+    }
+    switch (productId) {
+        case 0x1304:
+            /*
+             * Diagnostic fallback: expose the connected SC2 child PID instead
+             * of the receiver. Native Windows captures show Steam normally
+             * initializes the 0x1304 receiver, so this is not the default.
+             */
+            return 0x1302;
+        case 0x1305:
+            return 0x1303;
+        default:
+            return productId;
+    }
+}
+
 static void InfoFromHID(CHIDDeviceInfo *info, const IHS_HIDDeviceInfo *hid) {
+    uint32_t vendorId = hid->vendor_id;
+    uint32_t physicalProductId = hid->product_id;
+    uint32_t productId = RemoteHIDProductId(vendorId, physicalProductId);
+    bool useGenericIdentity = ShouldUseGenericRemoteIdentity(vendorId, productId);
+    bool nativeValveTriton = !useGenericIdentity && vendorId == 0x28de &&
+                             IsValveTritonProduct(physicalProductId);
+    bool nativeSteamProvider = hid->path != NULL && strstr(hid->path, "steam://") == hid->path;
+    bool forceGenericInfo = HIDDebugFlagEnabled("IHSPLAY_TRITON_GENERIC_INFO",
+                                                "/tmp/ihsplay-triton-generic-info");
     chiddevice_info__init(info);
     PROTOBUF_C_P_SET_VALUE(info, location, k_EDeviceLocationLocal);
     info->path = strdup(hid->path);
-    info->product_string = strdup(hid->product_string);
+    if (useGenericIdentity) {
+        info->product_string = strdup("IHS Virtual Gamepad");
+    } else if (nativeSteamProvider) {
+        info->product_string = strdup(hid->product_string != NULL ? hid->product_string : "Steam Controller");
+    } else if (nativeValveTriton && (physicalProductId == 0x1304 || physicalProductId == 0x1305)) {
+        info->product_string = strdup("Steam Controller Puck");
+    } else if (nativeValveTriton && (physicalProductId == 0x1302 || physicalProductId == 0x1303 ||
+                                     physicalProductId == 0x1205)) {
+        info->product_string = strdup("Steam Controller");
+    } else {
+        info->product_string = strdup(hid->product_string);
+    }
     if (hid->serial_number) {
         info->serial_number = strdup(hid->serial_number);
     }
-    if (hid->vendor_id && hid->product_id) {
-        PROTOBUF_C_P_SET_VALUE(info, vendor_id, hid->vendor_id);
-        PROTOBUF_C_P_SET_VALUE(info, product_id, hid->product_id);
-        PROTOBUF_C_P_SET_VALUE(info, release_number, hid->product_version);
+    if (!useGenericIdentity && vendorId == 0x28de) {
+        info->manufacturer_string = strdup("Valve Software");
+        if (info->serial_number == NULL) {
+            info->serial_number = strdup("ihs-triton-remote");
+        }
     }
-    PROTOBUF_C_P_SET_VALUE(info, usage_page, 1);
-    PROTOBUF_C_P_SET_VALUE(info, usage, 5/*For SDL_GameController*/);
-    PROTOBUF_C_P_SET_VALUE(info, is_generic_gamepad, true);
+    /*
+     * For Valve Triton/Steam Controller 2 we now expose the real identity and
+     * let the SDL HID backend pass through native raw reports. The generic
+     * identity is kept only as a disabled diagnostic fallback.
+     */
+    if (!useGenericIdentity && vendorId && productId) {
+        PROTOBUF_C_P_SET_VALUE(info, vendor_id, vendorId);
+        PROTOBUF_C_P_SET_VALUE(info, product_id, productId);
+        PROTOBUF_C_P_SET_VALUE(info, release_number, hid->product_version);
+        if (nativeSteamProvider) {
+            PROTOBUF_C_P_SET_VALUE(info, interface_number, hid->interface_number);
+        } else if (nativeValveTriton &&
+            (physicalProductId == 0x1304 || physicalProductId == 0x1305 || physicalProductId == 0x1205)) {
+            PROTOBUF_C_P_SET_VALUE(info, interface_number,
+                                   hid->interface_number > 0 ? hid->interface_number : 2);
+        }
+    }
+    if (!nativeValveTriton || forceGenericInfo) {
+        PROTOBUF_C_P_SET_VALUE(info, usage_page, 1);
+        PROTOBUF_C_P_SET_VALUE(info, usage, 5/*For SDL_GameController*/);
+        PROTOBUF_C_P_SET_VALUE(info, is_generic_gamepad, true);
+    }
     PROTOBUF_C_P_SET_VALUE(info, ostype, IHS_SteamOSTypeLinux);
 
     // Expect 0x8043ff
@@ -521,5 +694,29 @@ static void InfoFromHID(CHIDDeviceInfo *info, const IHS_HIDDeviceInfo *hid) {
                                  IHS_HID_CAP_STICKBTNS | IHS_HID_CAP_SHOULDERS | IHS_HID_CAP_TRIGGERS |
                                  IHS_HID_CAP_BACK | IHS_HID_CAP_START | IHS_HID_CAP_GUIDE | IHS_HID_CAP_MISC_1 |
                                  IHS_HID_CAP_XINPUT_OR_HIDAPI | IHS_HID_CAP_UNK_3 | IHS_HID_CAP_UNK_4;
-    PROTOBUF_C_P_SET_VALUE(info, caps_bits, capsBits);
+    if (!nativeValveTriton || forceGenericInfo) {
+        PROTOBUF_C_P_SET_VALUE(info, caps_bits, capsBits);
+    }
+}
+
+static bool IsValveTritonProduct(uint32_t productId) {
+    switch (productId) {
+        case 0x1302:
+        case 0x1303:
+        case 0x1304:
+        case 0x1305:
+        case 0x1205:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool HIDDebugFlagEnabled(const char *envName, const char *path) {
+    const char *env = getenv(envName);
+    if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0 &&
+        strcmp(env, "false") != 0 && strcmp(env, "no") != 0) {
+        return true;
+    }
+    return access(path, F_OK) == 0;
 }

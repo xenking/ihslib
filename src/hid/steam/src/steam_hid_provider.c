@@ -1,0 +1,189 @@
+#include "steam_hid_common.h"
+#include "steam_triton_constants.h"
+
+#include "hid/provider.h"
+#include "ihs_enumeration.h"
+#include "session/session_pri.h"
+
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+static IHS_HIDProvider *ProviderAlloc(const IHS_HIDProviderClass *cls);
+static void ProviderFree(IHS_HIDProvider *provider);
+static bool ProviderSupportsDevice(IHS_HIDProvider *provider, const char *path);
+static IHS_HIDDevice *ProviderOpenDevice(IHS_HIDProvider *provider, const char *path);
+static bool ProviderHasChange(IHS_HIDProvider *provider);
+static IHS_Enumeration *ProviderEnumerate(IHS_HIDProvider *provider);
+static void ProviderDeviceInfo(IHS_HIDProvider *provider, IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *info);
+static bool ProviderFindCandidate(SteamHIDProvider *provider, const char *remotePath, SteamHIDCandidate *candidate);
+
+static const IHS_HIDProviderClass ProviderClass = {
+        .alloc = ProviderAlloc,
+        .free = ProviderFree,
+        .supportsDevice = ProviderSupportsDevice,
+        .openDevice = ProviderOpenDevice,
+        .hasChange = ProviderHasChange,
+        .enumerateDevices = ProviderEnumerate,
+        .deviceInfo = ProviderDeviceInfo,
+};
+
+IHS_HIDProvider *IHS_HIDProviderSteamCreate(void) {
+    SteamHIDProvider *provider = (SteamHIDProvider *) IHS_SessionHIDProviderCreate(&ProviderClass);
+    provider->enabled = true;
+    SDL_hid_init();
+    return (IHS_HIDProvider *) provider;
+}
+
+void IHS_HIDProviderSteamDestroy(IHS_HIDProvider *provider) {
+    IHS_SessionHIDProviderDestroy(provider);
+}
+
+bool IHS_HIDProviderSteamSuppressesSDLDevice(uint16_t vendorId, uint16_t productId) {
+    return vendorId == STEAM_HID_VENDOR_VALVE && SteamTritonProduct(productId);
+}
+
+static IHS_HIDProvider *ProviderAlloc(const IHS_HIDProviderClass *cls) {
+    SteamHIDProvider *provider = calloc(1, sizeof(SteamHIDProvider));
+    provider->base.cls = cls;
+    return (IHS_HIDProvider *) provider;
+}
+
+static void ProviderFree(IHS_HIDProvider *provider) {
+    free(provider);
+}
+
+static bool ProviderSupportsDevice(IHS_HIDProvider *provider, const char *path) {
+    (void) provider;
+    return path != NULL && strncmp(path, STEAM_HID_PATH_PREFIX, strlen(STEAM_HID_PATH_PREFIX)) == 0;
+}
+
+static IHS_HIDDevice *ProviderOpenDevice(IHS_HIDProvider *provider, const char *path) {
+    SteamHIDProvider *steam = (SteamHIDProvider *) provider;
+    SteamHIDCandidate candidate;
+    assert(ProviderSupportsDevice(provider, path));
+    if (!ProviderFindCandidate(steam, path, &candidate)) {
+        IHS_SessionLog(IHS_HIDProviderGetSession(provider), IHS_LogLevelWarn, "SteamHID",
+                       "open path=%s failed: candidate not found", path);
+        return NULL;
+    }
+    IHS_SessionLog(IHS_HIDProviderGetSession(provider), IHS_LogLevelInfo, "SteamHID",
+                   "open path=%s vid=%04x pid=%04x iface=%d usage_page=%04x usage=%04x",
+                   candidate.remote_path, candidate.vendor_id, candidate.product_id,
+                   candidate.interface_number, candidate.usage_page, candidate.usage);
+    return SteamHIDDeviceCreate(steam, &candidate);
+}
+
+static bool ProviderHasChange(IHS_HIDProvider *provider) {
+    (void) provider;
+    return false;
+}
+
+static IHS_Enumeration *ProviderEnumerate(IHS_HIDProvider *provider) {
+    SteamHIDProvider *steam = (SteamHIDProvider *) provider;
+    if (provider->manager != NULL) {
+        IHS_SessionLog(IHS_HIDProviderGetSession(provider), IHS_LogLevelInfo, "SteamHID",
+                       "backend=hidapi enabled=%d", steam->enabled ? 1 : 0);
+    }
+    return SteamHIDEnumerate(steam);
+}
+
+static void ProviderDeviceInfo(IHS_HIDProvider *provider, IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *info) {
+    (void) provider;
+    SteamHIDEnumerationGetInfo(enumeration, info);
+}
+
+static bool ProviderFindCandidate(SteamHIDProvider *provider, const char *remotePath, SteamHIDCandidate *candidate) {
+    bool found = false;
+    IHS_Enumeration *enumeration = SteamHIDEnumerate(provider);
+    for (IHS_EnumerationReset(enumeration); !IHS_EnumerationEnded(enumeration); IHS_EnumerationNext(enumeration)) {
+        SteamHIDCandidate *current = IHS_EnumerationGet(enumeration);
+        if (current != NULL && strcmp(current->remote_path, remotePath) == 0) {
+            *candidate = *current;
+            found = true;
+            break;
+        }
+    }
+    IHS_EnumerationFree(enumeration);
+    return found;
+}
+
+void SteamHIDCopyWide(char *dest, size_t destLen, const wchar_t *src) {
+    size_t i;
+    if (destLen == 0) {
+        return;
+    }
+    dest[0] = '\0';
+    if (src == NULL) {
+        return;
+    }
+    for (i = 0; i + 1 < destLen && src[i] != 0; ++i) {
+        wchar_t c = src[i];
+        dest[i] = (c >= 32 && c < 127) ? (char) c : '?';
+    }
+    dest[i] = '\0';
+}
+
+bool SteamHIDCandidateAllowed(const SteamHIDCandidate *candidate) {
+    if (candidate->vendor_id != STEAM_HID_VENDOR_VALVE || !SteamTritonProduct(candidate->product_id)) {
+        return false;
+    }
+    if (candidate->usage_page == 0x0001 && (candidate->usage == 0x0002 || candidate->usage == 0x0006)) {
+        return false;
+    }
+    return candidate->interface_number >= 2 || candidate->usage_page == 0 || candidate->usage_page >= 0xff00;
+}
+
+void SteamHIDCandidateFromSDL(SteamHIDCandidate *candidate, const struct SDL_hid_device_info *info) {
+    memset(candidate, 0, sizeof(*candidate));
+    if (info->path != NULL) {
+        snprintf(candidate->backend_path, sizeof(candidate->backend_path), "%s", info->path);
+    }
+    snprintf(candidate->remote_path, sizeof(candidate->remote_path), "%s%s",
+             STEAM_HID_PATH_PREFIX, candidate->backend_path);
+    candidate->vendor_id = info->vendor_id;
+    candidate->product_id = info->product_id;
+    candidate->release_number = info->release_number;
+    candidate->interface_number = info->interface_number;
+    candidate->usage_page = info->usage_page;
+    candidate->usage = info->usage;
+    SteamHIDCopyWide(candidate->manufacturer, sizeof(candidate->manufacturer), info->manufacturer_string);
+    SteamHIDCopyWide(candidate->product, sizeof(candidate->product), info->product_string);
+    SteamHIDCopyWide(candidate->serial, sizeof(candidate->serial), info->serial_number);
+    if (candidate->product[0] == '\0') {
+        snprintf(candidate->product, sizeof(candidate->product), "Steam Controller");
+    }
+    candidate->allowed = SteamHIDCandidateAllowed(candidate);
+}
+
+bool SteamHIDProbeCandidate(SteamHIDCandidate *candidate, uint8_t *firstOut, size_t *lenOut) {
+    bool ok = false;
+    uint8_t report[STEAM_HID_MAX_REPORT];
+    SDL_hid_device *handle;
+    int rc;
+    if (firstOut != NULL) {
+        *firstOut = 0;
+    }
+    if (lenOut != NULL) {
+        *lenOut = 0;
+    }
+    handle = SDL_hid_open_path(candidate->backend_path, 0);
+    if (handle == NULL) {
+        return false;
+    }
+    rc = SDL_hid_read_timeout(handle, report, sizeof(report), 25);
+    if (rc > 0) {
+        candidate->probed = true;
+        candidate->probe_first = report[0];
+        candidate->probe_len = (size_t) rc;
+        if (firstOut != NULL) {
+            *firstOut = report[0];
+        }
+        if (lenOut != NULL) {
+            *lenOut = (size_t) rc;
+        }
+        ok = SteamTritonInputReportFirst(report[0]);
+    }
+    SDL_hid_close(handle);
+    return ok;
+}

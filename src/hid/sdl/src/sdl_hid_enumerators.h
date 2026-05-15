@@ -40,9 +40,10 @@ typedef struct GameControllerEnumeration {
 
     int joystickIndex;
     int joystickCount;
+    int virtualInterface;
 
     struct {
-        char path[16];
+        char path[32];
         char product_string[64];
         char serial_number[64];
     } temp;

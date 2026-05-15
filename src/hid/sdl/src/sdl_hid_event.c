@@ -71,6 +71,20 @@ bool IHS_HIDHandleSDLEvent(IHS_Session *session, const SDL_Event *event) {
             }
             return changed;
         }
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        case SDL_CONTROLLERTOUCHPADDOWN:
+        case SDL_CONTROLLERTOUCHPADMOTION:
+        case SDL_CONTROLLERTOUCHPADUP: {
+            /*
+             * SC2 receiver on webOS emits noisy touchpad/finger events even when
+             * the user is not intentionally using pads. Forwarding these floods
+             * Steam RemoteHID and produces phantom cursor/click actions.
+             */
+            (void) session;
+            (void) event;
+            return false;
+        }
+#endif
     }
     return false;
 }
@@ -84,6 +98,11 @@ bool IHS_HIDResetSDLGameControllers(IHS_Session *session) {
             continue;
         }
         IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 18)
+        if (IHS_HIDDeviceSDLIsNativeTriton(device)) {
+            continue;
+        }
+#endif
         IHS_HIDDeviceLock(managed->device);
         if (IHS_HIDReportSDLClear(&device->states.current)) {
             changed = true;
@@ -115,6 +134,15 @@ static bool HandleCButtonEvent(IHS_HIDManager *manager, const SDL_ControllerButt
     }
     IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
     assert(device != NULL);
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 18)
+    if (IHS_HIDDeviceSDLIsNativeTriton(device)) {
+        bool changed;
+        IHS_HIDDeviceLock(managed->device);
+        changed = IHS_HIDDeviceSDLQueueNativeButtonReport(device, event->button, event->state == SDL_PRESSED);
+        IHS_HIDDeviceUnlock(managed->device);
+        return changed;
+    }
+#endif
     IHS_HIDDeviceLock(managed->device);
     bool changed = IHS_HIDReportSDLSetButton(&device->states.current, event->button,
                                              event->state == SDL_PRESSED);
@@ -134,6 +162,15 @@ static bool HandleCAxisEvent(IHS_HIDManager *manager, const SDL_ControllerAxisEv
     }
     IHS_HIDDeviceSDL *device = (IHS_HIDDeviceSDL *) managed->device;
     assert(device != NULL);
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 18)
+    if (IHS_HIDDeviceSDLIsNativeTriton(device)) {
+        bool changed;
+        IHS_HIDDeviceLock(managed->device);
+        changed = IHS_HIDDeviceSDLQueueNativeAxisReport(device, event->axis, event->value);
+        IHS_HIDDeviceUnlock(managed->device);
+        return changed;
+    }
+#endif
     IHS_HIDDeviceLock(managed->device);
     bool changed = IHS_HIDReportSDLSetAxis(&device->states.current, event->axis, event->value);
     if (changed) {
@@ -146,6 +183,19 @@ static bool HandleCAxisEvent(IHS_HIDManager *manager, const SDL_ControllerAxisEv
 }
 
 static bool HandleSensorEvent(IHS_HIDManager *manager, const SDL_ControllerSensorEvent *event) {
+    /*
+     * Generic RemoteHID cannot carry Steam Controller 2 motion/touch semantics
+     * correctly, and forwarding raw SDL sensor noise floods the control channel
+     * (~800 reports/sec observed) which causes delayed video/input playback.
+     * Native Triton forwarding must not queue on SDL sensor events either:
+     * SDL's Triton driver emits high-rate IMU updates, while Steam RemoteHID
+     * accepts state snapshots on button/axis/touch changes and explicit full
+     * report requests.
+     */
+    (void) manager;
+    (void) event;
+    return false;
+#if 0
     IHS_HIDManagedDevice *managed = IHS_HIDManagerDeviceByJoystickID(manager, event->which);
     if (managed == NULL) {
         return false;
@@ -166,4 +216,5 @@ static bool HandleSensorEvent(IHS_HIDManager *manager, const SDL_ControllerSenso
     }
     IHS_HIDDeviceUnlock(managed->device);
     return changed;
+#endif
 }

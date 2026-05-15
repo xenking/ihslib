@@ -78,6 +78,7 @@ typedef struct IHS_HIDDeviceInfo {
     /** Device Product ID */
     uint16_t product_id;
     uint16_t product_version;
+    int interface_number;
 } IHS_HIDDeviceInfo;
 
 typedef struct IHS_HIDDeviceClass IHS_HIDDeviceClass;

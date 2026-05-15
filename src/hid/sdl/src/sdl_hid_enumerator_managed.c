@@ -51,6 +51,10 @@ static bool EnumerationGetInfo(IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *
 
 static int NextControllerIndex(int current, int count);
 
+static bool IsDeviceValveTriton(int index);
+
+static int DeviceVirtualInterfaceCount(int index);
+
 const static IHS_HIDDeviceSDLEnumerationClass ManagedEnumerationClass = {
         .base = {
                 .alloc = EnumerationAlloc,
@@ -82,7 +86,7 @@ static size_t EnumerationCount(const IHS_Enumeration *enumeration) {
     const GameControllerEnumeration *gce = (const GameControllerEnumeration *) enumeration;
     for (int i = 0, j = gce->joystickCount; i < j; i++) {
         if (SDL_IsGameController(i)) {
-            count++;
+            count += (size_t) DeviceVirtualInterfaceCount(i);
         }
     }
     return count;
@@ -90,8 +94,9 @@ static size_t EnumerationCount(const IHS_Enumeration *enumeration) {
 
 static void EnumerationReset(IHS_Enumeration *enumeration) {
     GameControllerEnumeration *gce = (GameControllerEnumeration *) enumeration;
-    gce->joystickIndex = 0;
     gce->joystickCount = SDL_NumJoysticks();
+    gce->joystickIndex = NextControllerIndex(-1, gce->joystickCount);
+    gce->virtualInterface = 0;
 }
 
 static bool EnumerationEnded(const IHS_Enumeration *enumeration) {
@@ -109,7 +114,13 @@ static void *EnumerationGet(const IHS_Enumeration *enumeration) {
 
 static void *EnumerationNext(IHS_Enumeration *enumeration) {
     GameControllerEnumeration *gce = (GameControllerEnumeration *) enumeration;
-    gce->joystickIndex = NextControllerIndex(gce->joystickIndex, gce->joystickCount);
+    if (gce->joystickIndex < gce->joystickCount &&
+        gce->virtualInterface + 1 < DeviceVirtualInterfaceCount(gce->joystickIndex)) {
+        gce->virtualInterface++;
+    } else {
+        gce->joystickIndex = NextControllerIndex(gce->joystickIndex, gce->joystickCount);
+        gce->virtualInterface = 0;
+    }
     return EnumerationGet(enumeration);
 }
 
@@ -120,17 +131,44 @@ static bool EnumerationGetInfo(IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *
     if (instanceId == -1) {
         return false;
     }
-    snprintf(gce->temp.path, 16, "sdl://%d", instanceId);
-    const char *name = SDL_JoystickNameForIndex(index);
-    if (name != NULL) {
-        strncpy(gce->temp.product_string, name, 63);
-        gce->temp.product_string[63] = '\0';
+    if (IsDeviceValveTriton(index) && gce->virtualInterface < 5) {
+        snprintf(gce->temp.path, sizeof(gce->temp.path), "sdl://%d/if%d",
+                 instanceId, gce->virtualInterface + 2);
+        snprintf(gce->temp.serial_number, sizeof(gce->temp.serial_number),
+                 "ihs-triton-remote - %d", gce->virtualInterface);
+        info->serial_number = gce->temp.serial_number;
+        info->interface_number = gce->virtualInterface + 2;
+    } else if (IsDeviceValveTriton(index)) {
+        snprintf(gce->temp.path, sizeof(gce->temp.path), "sdl://%d/child", instanceId);
+        gce->temp.serial_number[0] = '\0';
+        strcpy(gce->temp.product_string, "Steam Controller");
+        info->serial_number = gce->temp.serial_number;
+        info->interface_number = IHS_SDL_STEAM_CONTROLLER_V1_INTERFACE;
     } else {
-        strcpy(gce->temp.product_string, "Generic Gamepad");
+        snprintf(gce->temp.path, sizeof(gce->temp.path), "sdl://%d", instanceId);
+    }
+    if (!IsDeviceValveTriton(index) || gce->virtualInterface < 5) {
+        const char *name = SDL_JoystickNameForIndex(index);
+        if (name != NULL) {
+            strncpy(gce->temp.product_string, name, 63);
+            gce->temp.product_string[63] = '\0';
+        } else {
+            strcpy(gce->temp.product_string, "Generic Gamepad");
+        }
     }
     info->vendor_id = SDL_JoystickGetDeviceVendor(index);
     info->product_id = SDL_JoystickGetDeviceProduct(index);
     info->product_version = SDL_JoystickGetDeviceProductVersion(index);
+    if (IsDeviceValveTriton(index) && gce->virtualInterface >= 5) {
+        /*
+         * Native Steam Deck RemoteHID exposes the connected SC2-through-puck
+         * child as a legacy V1 Steam Controller device, not as the Triton
+         * controller PID. Host Steam then logs "Controller uses V1 HID
+         * protocol" and accepts V1 state packets.
+         */
+        info->product_id = IHS_SDL_STEAM_CONTROLLER_V1_PRODUCT_ID;
+        info->product_version = IHS_SDL_STEAM_CONTROLLER_V1_RELEASE;
+    }
     info->path = gce->temp.path;
     info->product_string = gce->temp.product_string;
     return true;
@@ -145,6 +183,31 @@ static int NextControllerIndex(int current, int count) {
         i++;
     }
     return i;
+}
+
+static bool IsDeviceValveTriton(int index) {
+    uint16_t vendor = SDL_JoystickGetDeviceVendor(index);
+    uint16_t product = SDL_JoystickGetDeviceProduct(index);
+    if (vendor == 0 || product == 0) {
+        SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(index);
+        IHS_HIDDeviceSDLGetJoystickGUIDInfo(&guid, &vendor, &product, NULL, NULL);
+    }
+    if (vendor != 0x28de) {
+        return false;
+    }
+    switch (product) {
+        case 0x1302:
+        case 0x1303:
+        case 0x1304:
+        case 0x1305:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int DeviceVirtualInterfaceCount(int index) {
+    return IsDeviceValveTriton(index) ? 6 : 1;
 }
 
 #endif

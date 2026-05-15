@@ -80,9 +80,19 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
     assert(type == IHS_SessionPacketTypeUnreliable || type == IHS_SessionPacketTypeUnreliableFrag);
     IHS_MutexLock(dataCh->windowLock);
     if (!IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
-        IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data", "%s channel items overflow! Available: %u",
-                       DataChannelName(channel->type), IHS_SessionPacketsWindowAvailable(dataCh->window));
-        IHS_SessionPacketsWindowDiscard(dataCh->window, 0);
+        uint16_t windowAvailable = IHS_SessionPacketsWindowAvailable(dataCh->window);
+        uint16_t windowSize = IHS_SessionPacketsWindowSize(dataCh->window);
+        dataCh->overflowCount++;
+        if (dataCh->overflowCount <= 8 || dataCh->overflowCount % 100 == 0) {
+            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data",
+                           "%s channel packet window overflow; reset/request keyframe packetId=%u fragmentId=%d type=%u size=%u available=%u total=%u",
+                           DataChannelName(channel->type), packet->header.packetId, packet->header.fragmentId,
+                           packet->header.type, windowSize, windowAvailable, dataCh->overflowCount);
+        }
+        IHS_SessionPacketsWindowReset(dataCh->window);
+        if (type == IHS_SessionPacketTypeUnreliable) {
+            IHS_SessionPacketsWindowAdd(dataCh->window, packet);
+        }
         IHS_SessionChannelDataLost(channel);
     }
     IHS_CondSignal(dataCh->windowCond);
