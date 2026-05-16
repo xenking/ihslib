@@ -95,6 +95,8 @@ typedef struct SteamHIDProvider {
     IHS_Mutex *lock;
     bool enabled;
     size_t activeOpenCount;
+    SteamHIDCandidate activeCandidate;
+    bool activeCandidateValid;
     size_t cachedConnectedCount;
     bool cachedConnectedCountValid;
     uint32_t connectedCacheTick;
@@ -108,9 +110,10 @@ bool SteamHIDProbeCandidate(SteamHIDCandidate *candidate, uint8_t *firstOut, siz
 
 IHS_Enumeration *SteamHIDEnumerate(SteamHIDProvider *provider);
 IHS_Enumeration *SteamHIDEnumerateNoProbe(SteamHIDProvider *provider);
+IHS_Enumeration *SteamHIDEnumerateCached(SteamHIDProvider *provider, const SteamHIDCandidate *candidate);
 bool SteamHIDEnumerationGetInfo(IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *info);
 
-void SteamHIDProviderDeviceOpened(SteamHIDProvider *provider);
+void SteamHIDProviderDeviceOpened(SteamHIDProvider *provider, const SteamHIDCandidate *candidate);
 void SteamHIDProviderDeviceClosed(SteamHIDProvider *provider);
 
 IHS_HIDDevice *SteamHIDDeviceCreate(SteamHIDProvider *provider, const SteamHIDCandidate *candidate);

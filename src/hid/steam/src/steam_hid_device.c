@@ -77,7 +77,7 @@ IHS_HIDDevice *SteamHIDDeviceCreate(SteamHIDProvider *provider, const SteamHIDCa
                    "open backend=hidapi path=%s remote=%s vid=%04x pid=%04x iface=%d",
                    candidate->backend_path, candidate->remote_path, candidate->vendor_id,
                    candidate->product_id, candidate->interface_number);
-    SteamHIDProviderDeviceOpened(provider);
+    SteamHIDProviderDeviceOpened(provider, candidate);
     device->countedActive = true;
     DeviceSendLizardOff(device, "open");
     return (IHS_HIDDevice *) device;
@@ -259,6 +259,8 @@ static int DeviceRequestFullReport(IHS_HIDDevice *device) {
     SteamHIDDevice *steam = (SteamHIDDevice *) device;
     bool queued = false;
     bool queuedState = false;
+    bool fallbackAny = false;
+    bool noReport = false;
     size_t latestAnyLen;
     size_t latestStateLen;
     uint8_t latestAnyFirst;
@@ -275,12 +277,16 @@ static int DeviceRequestFullReport(IHS_HIDDevice *device) {
         queuedState = queued;
     } else if (steam->latestReportLen > 0) {
         queued = DeviceQueueReportLocked(steam, steam->latestReport, steam->latestReportLen);
+        fallbackAny = queued;
+    } else {
+        noReport = true;
     }
     IHS_HIDDeviceUnlock(device);
-    IHS_HIDDeviceLog(device, IHS_LogLevelInfo, "SteamHID",
-                     "request full state_len=%zu state_first=%02x state_valid=%d latest_any_len=%zu latest_any_first=%02x queued=%d queued_state=%d",
+    IHS_HIDDeviceLog(device, (fallbackAny || noReport || !queued) ? IHS_LogLevelWarn : IHS_LogLevelInfo, "SteamHID",
+                     "request full state_len=%zu state_first=%02x state_valid=%d latest_any_len=%zu latest_any_first=%02x queued=%d queued_state=%d fallback_any=%d no_report=%d",
                      latestStateLen, latestStateFirst, stateValid ? 1 : 0,
-                     latestAnyLen, latestAnyFirst, queued ? 1 : 0, queuedState ? 1 : 0);
+                     latestAnyLen, latestAnyFirst, queued ? 1 : 0, queuedState ? 1 : 0,
+                     fallbackAny ? 1 : 0, noReport ? 1 : 0);
     return 0;
 }
 

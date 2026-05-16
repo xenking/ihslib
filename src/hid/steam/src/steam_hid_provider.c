@@ -19,6 +19,7 @@ static bool ProviderHasChange(IHS_HIDProvider *provider);
 static IHS_Enumeration *ProviderEnumerate(IHS_HIDProvider *provider);
 static void ProviderDeviceInfo(IHS_HIDProvider *provider, IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *info);
 static bool ProviderFindCandidate(SteamHIDProvider *provider, const char *remotePath, SteamHIDCandidate *candidate);
+static bool ProviderGetActiveCandidate(SteamHIDProvider *provider, SteamHIDCandidate *candidate);
 
 static const IHS_HIDProviderClass ProviderClass = {
         .alloc = ProviderAlloc,
@@ -64,14 +65,23 @@ size_t IHS_HIDProviderSteamConnectedCount(IHS_HIDProvider *provider) {
         count = steam->cachedConnectedCount;
     } else {
         IHS_MutexUnlock(steam->lock);
-        IHS_Enumeration *enumeration = SteamHIDEnumerateNoProbe(steam);
+        /*
+         * Idle UI count must mean "controller is online", not merely "receiver
+         * is present".  A no-probe enumerate sees the SC2 puck even when the
+         * controller is powered off, which made the UI report a phantom
+         * gamepad and allowed a puck-only stream start.  Probing while idle is
+         * safe enough and is cached; while a stream device is open we still use
+         * activeOpenCount above to avoid stealing reports from the active
+         * handle.
+         */
+        IHS_Enumeration *enumeration = SteamHIDEnumerate(steam);
         count = IHS_EnumerationCount(enumeration);
         IHS_EnumerationFree(enumeration);
         IHS_MutexLock(steam->lock);
         steam->cachedConnectedCount = count;
         steam->cachedConnectedCountValid = true;
         steam->connectedCacheTick = now;
-        source = "enumerate_no_probe";
+        source = "probe";
     }
     shouldLog = provider->manager != NULL &&
                 (steam->lastConnectedCountLogTick == 0 ||
@@ -134,9 +144,18 @@ static bool ProviderHasChange(IHS_HIDProvider *provider) {
 
 static IHS_Enumeration *ProviderEnumerate(IHS_HIDProvider *provider) {
     SteamHIDProvider *steam = (SteamHIDProvider *) provider;
+    SteamHIDCandidate activeCandidate;
+    if (ProviderGetActiveCandidate(steam, &activeCandidate)) {
+        if (provider->manager != NULL) {
+            IHS_SessionLog(IHS_HIDProviderGetSession(provider), IHS_LogLevelInfo, "SteamHID",
+                           "backend=hidapi enabled=%d enumerate source=active_cache active_open_count=%zu",
+                           steam->enabled ? 1 : 0, steam->activeOpenCount);
+        }
+        return SteamHIDEnumerateCached(steam, &activeCandidate);
+    }
     if (provider->manager != NULL) {
         IHS_SessionLog(IHS_HIDProviderGetSession(provider), IHS_LogLevelInfo, "SteamHID",
-                       "backend=hidapi enabled=%d", steam->enabled ? 1 : 0);
+                       "backend=hidapi enabled=%d enumerate source=probe_initial", steam->enabled ? 1 : 0);
     }
     return SteamHIDEnumerate(steam);
 }
@@ -148,6 +167,26 @@ static void ProviderDeviceInfo(IHS_HIDProvider *provider, IHS_Enumeration *enume
 
 static bool ProviderFindCandidate(SteamHIDProvider *provider, const char *remotePath, SteamHIDCandidate *candidate) {
     bool found = false;
+    SteamHIDCandidate activeCandidate;
+    if (ProviderGetActiveCandidate(provider, &activeCandidate)) {
+        if (strcmp(activeCandidate.remote_path, remotePath) == 0) {
+            *candidate = activeCandidate;
+            return true;
+        }
+        IHS_Enumeration *noProbeEnumeration = SteamHIDEnumerateNoProbe(provider);
+        for (IHS_EnumerationReset(noProbeEnumeration);
+             !IHS_EnumerationEnded(noProbeEnumeration);
+             IHS_EnumerationNext(noProbeEnumeration)) {
+            SteamHIDCandidate *current = IHS_EnumerationGet(noProbeEnumeration);
+            if (current != NULL && strcmp(current->remote_path, remotePath) == 0) {
+                *candidate = *current;
+                found = true;
+                break;
+            }
+        }
+        IHS_EnumerationFree(noProbeEnumeration);
+        return found;
+    }
     IHS_Enumeration *enumeration = SteamHIDEnumerate(provider);
     for (IHS_EnumerationReset(enumeration); !IHS_EnumerationEnded(enumeration); IHS_EnumerationNext(enumeration)) {
         SteamHIDCandidate *current = IHS_EnumerationGet(enumeration);
@@ -161,12 +200,33 @@ static bool ProviderFindCandidate(SteamHIDProvider *provider, const char *remote
     return found;
 }
 
-void SteamHIDProviderDeviceOpened(SteamHIDProvider *provider) {
+static bool ProviderGetActiveCandidate(SteamHIDProvider *provider, SteamHIDCandidate *candidate) {
+    bool found = false;
+    if (provider == NULL || candidate == NULL) {
+        return false;
+    }
+    IHS_MutexLock(provider->lock);
+    if (provider->activeOpenCount > 0 && provider->activeCandidateValid) {
+        *candidate = provider->activeCandidate;
+        found = true;
+    }
+    IHS_MutexUnlock(provider->lock);
+    return found;
+}
+
+void SteamHIDProviderDeviceOpened(SteamHIDProvider *provider, const SteamHIDCandidate *candidate) {
     if (provider == NULL) {
         return;
     }
     IHS_MutexLock(provider->lock);
     provider->activeOpenCount++;
+    if (candidate != NULL) {
+        provider->activeCandidate = *candidate;
+        provider->activeCandidate.probed = false;
+        provider->activeCandidate.probe_first = 0;
+        provider->activeCandidate.probe_len = 0;
+        provider->activeCandidateValid = true;
+    }
     provider->cachedConnectedCount = provider->activeOpenCount;
     provider->cachedConnectedCountValid = true;
     provider->connectedCacheTick = SDL_GetTicks();
@@ -181,9 +241,15 @@ void SteamHIDProviderDeviceClosed(SteamHIDProvider *provider) {
     if (provider->activeOpenCount > 0) {
         provider->activeOpenCount--;
     }
-    provider->cachedConnectedCount = provider->activeOpenCount;
-    provider->cachedConnectedCountValid = true;
-    provider->connectedCacheTick = SDL_GetTicks();
+    if (provider->activeOpenCount == 0) {
+        provider->activeCandidateValid = false;
+        provider->cachedConnectedCountValid = false;
+        provider->connectedCacheTick = 0;
+    } else {
+        provider->cachedConnectedCount = provider->activeOpenCount;
+        provider->cachedConnectedCountValid = true;
+        provider->connectedCacheTick = SDL_GetTicks();
+    }
     IHS_MutexUnlock(provider->lock);
 }
 

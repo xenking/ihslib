@@ -43,6 +43,7 @@ typedef struct IHS_SessionInfo {
 typedef struct IHS_SessionConfig {
     bool enableAudio;
     bool enableHevc;
+    bool enableHdr;
     int32_t maxBitrateKbps;
     int32_t quality;
     int32_t audioChannels;
