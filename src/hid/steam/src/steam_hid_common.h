@@ -87,11 +87,18 @@ typedef struct SteamHIDDevice {
     uint32_t featureGetCount;
     uint32_t featureSendFailCount;
     uint32_t featureGetFailCount;
+    bool countedActive;
 } SteamHIDDevice;
 
 typedef struct SteamHIDProvider {
     IHS_HIDProvider base;
+    IHS_Mutex *lock;
     bool enabled;
+    size_t activeOpenCount;
+    size_t cachedConnectedCount;
+    bool cachedConnectedCountValid;
+    uint32_t connectedCacheTick;
+    uint32_t lastConnectedCountLogTick;
 } SteamHIDProvider;
 
 void SteamHIDCopyWide(char *dest, size_t destLen, const wchar_t *src);
@@ -100,6 +107,10 @@ void SteamHIDCandidateFromSDL(SteamHIDCandidate *candidate, const struct SDL_hid
 bool SteamHIDProbeCandidate(SteamHIDCandidate *candidate, uint8_t *firstOut, size_t *lenOut);
 
 IHS_Enumeration *SteamHIDEnumerate(SteamHIDProvider *provider);
+IHS_Enumeration *SteamHIDEnumerateNoProbe(SteamHIDProvider *provider);
 bool SteamHIDEnumerationGetInfo(IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *info);
+
+void SteamHIDProviderDeviceOpened(SteamHIDProvider *provider);
+void SteamHIDProviderDeviceClosed(SteamHIDProvider *provider);
 
 IHS_HIDDevice *SteamHIDDeviceCreate(SteamHIDProvider *provider, const SteamHIDCandidate *candidate);

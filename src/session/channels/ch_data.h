@@ -51,7 +51,11 @@ typedef struct IHS_SessionChannelData {
     uint32_t lastPacketTimestamp;
     uint32_t overflowCount;
     uint32_t droppedLeadingFragments;
+    uint32_t highWatermarkResets;
+    uint32_t dataLostRequests;
     uint64_t lastLeadingFragmentLostMs;
+    uint64_t lastHighWatermarkLostMs;
+    uint64_t firstUnpollableWindowMs;
     uint64_t firstPacketWallMs;
 } IHS_SessionChannelData;
 
@@ -79,6 +83,8 @@ void IHS_SessionChannelDataDeinit(IHS_SessionChannel *channel);
 void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPacket *packet);
 
 void IHS_SessionChannelDataLost(IHS_SessionChannel *channel);
+
+void IHS_SessionChannelDataLostWithReason(IHS_SessionChannel *channel, const char *reason);
 
 void IHS_SessionChannelDataStopped(IHS_SessionChannel *channel);
 

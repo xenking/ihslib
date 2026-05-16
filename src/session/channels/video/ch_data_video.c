@@ -53,6 +53,8 @@ typedef struct IHS_SessionChannelVideo {
         uint64_t waitingKeyFrame;
         uint64_t lastDecoderKeyFrameRequest;
         uint64_t videoStartMs;
+        uint64_t firstKeyFrameMs;
+        uint64_t firstSubmittedFrameMs;
         bool synced;
         bool requestedInitialKeyFrame;
         bool frameStarted;
@@ -144,6 +146,8 @@ static void ChannelVideoInit(IHS_SessionChannel *channel, const void *config) {
     videoCh->states.waitingKeyFrame = 0;
     videoCh->states.lastDecoderKeyFrameRequest = 0;
     videoCh->states.videoStartMs = 0;
+    videoCh->states.firstKeyFrameMs = 0;
+    videoCh->states.firstSubmittedFrameMs = 0;
     videoCh->states.synced = false;
     videoCh->states.requestedInitialKeyFrame = false;
     videoCh->states.frameStarted = false;
@@ -187,7 +191,7 @@ static bool DataStart(IHS_SessionChannel *channel) {
 
     IHS_SessionLog(session, IHS_LogLevelWarn, "Video",
                    "Startup keyframe preflight; request initial keyframe since_video_start_ms=0");
-    IHS_SessionChannelDataLost(channel);
+    IHS_SessionChannelDataLostWithReason(channel, "startup_preflight");
 
     CVideoDecoderInfoMsg message = CVIDEO_DECODER_INFO_MSG__INIT;
     message.info = "Marvell hardware decoding";
@@ -207,11 +211,21 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
     IHS_MutexLock(videoCh->stateMutex);
 
     if (vhead.flags & VideoFrameFlagKeyFrame) {
+        const uint64_t now = IHS_TimerNow();
         DiscardPending(videoCh);
         videoCh->states.waitingKeyFrame = 0;
         videoCh->states.expectedSequence = vhead.sequence;
         videoCh->states.synced = true;
         videoCh->states.requestedInitialKeyFrame = true;
+        if (videoCh->states.firstKeyFrameMs == 0) {
+            videoCh->states.firstKeyFrameMs = now;
+            IHS_SessionLog(channel->session, IHS_LogLevelInfo, "Video",
+                           "Startup first keyframe sequence=%u since_video_start_ms=%llu",
+                           vhead.sequence,
+                           (unsigned long long) (videoCh->states.videoStartMs > 0
+                                                 ? now - videoCh->states.videoStartMs
+                                                 : 0));
+        }
         IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Video", "Coming keyframe");
     }
 
@@ -222,14 +236,14 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
                            "Startup waiting for keyframe; request initial keyframe sequence=%u since_video_start_ms=%llu",
                            vhead.sequence, (unsigned long long) sinceStart);
-            IHS_SessionChannelDataLost(channel);
+            IHS_SessionChannelDataLostWithReason(channel, "startup_waiting_for_keyframe");
             videoCh->states.requestedInitialKeyFrame = true;
             videoCh->states.waitingKeyFrame = now;
         } else if (videoCh->states.waitingKeyFrame == 0 ||
             now - videoCh->states.waitingKeyFrame >= VIDEO_KEYFRAME_REREQUEST_MS) {
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
                            "Drop video frame before keyframe sequence=%u, request keyframe", vhead.sequence);
-            IHS_SessionChannelDataLost(channel);
+            IHS_SessionChannelDataLostWithReason(channel, "drop_before_keyframe");
             videoCh->states.waitingKeyFrame = now;
         }
         goto unlock;
@@ -240,7 +254,7 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
         const uint64_t now = IHS_TimerNow();
         if (now - videoCh->states.waitingKeyFrame >= VIDEO_KEYFRAME_REREQUEST_MS) {
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video", "Keyframe wait timeout, re-request keyframe");
-            IHS_SessionChannelDataLost(channel);
+            IHS_SessionChannelDataLostWithReason(channel, "keyframe_wait_timeout");
             videoCh->states.waitingKeyFrame = now;
         }
     } else if (vhead.sequence != videoCh->states.expectedSequence) {
@@ -250,7 +264,7 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
         DiscardPending(videoCh);
         videoCh->states.synced = false;
         videoCh->states.waitingKeyFrame = IHS_TimerNow();
-        IHS_SessionChannelDataLost(channel);
+        IHS_SessionChannelDataLostWithReason(channel, "unexpected_sequence");
         goto unlock;
     }
     videoCh->states.expectedSequence = vhead.sequence + 1;
@@ -406,7 +420,7 @@ static void SubmitFrame(IHS_SessionChannel *channel, IHS_Buffer *data, IHS_Strea
         if (videoCh->states.lastDecoderKeyFrameRequest == 0 ||
             now - videoCh->states.lastDecoderKeyFrameRequest >= 1000) {
             IHS_SessionLog(session, IHS_LogLevelInfo, "Video", "Decoder requested keyframe.");
-            IHS_SessionChannelDataLost(channel);
+            IHS_SessionChannelDataLostWithReason(channel, "decoder_report_lost");
             videoCh->states.lastDecoderKeyFrameRequest = now;
         } else {
             IHS_SessionLog(session, IHS_LogLevelDebug, "Video", "Decoder keyframe request throttled.");
@@ -414,6 +428,16 @@ static void SubmitFrame(IHS_SessionChannel *channel, IHS_Buffer *data, IHS_Strea
     } else if (result == IHS_StreamVideoSubmitError) {
         IHS_SessionLog(session, IHS_LogLevelError, "Video", "Decoder reported unrecoverable error.");
         IHS_SessionDisconnect(session);
+    }
+    if (videoCh->states.firstSubmittedFrameMs == 0) {
+        const uint64_t now = IHS_TimerNow();
+        videoCh->states.firstSubmittedFrameMs = now;
+        IHS_SessionLog(session, IHS_LogLevelInfo, "Video",
+                       "Startup first submitted frame size=%zu flags=%u since_video_start_ms=%llu",
+                       data->size, flags,
+                       (unsigned long long) (videoCh->states.videoStartMs > 0
+                                             ? now - videoCh->states.videoStartMs
+                                             : 0));
     }
 }
 

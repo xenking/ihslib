@@ -154,6 +154,29 @@ bool IHS_SessionPacketsWindowPoll(IHS_SessionPacketsWindow *window, IHS_SessionF
     return true;
 }
 
+bool IHS_SessionPacketsWindowHasFrame(const IHS_SessionPacketsWindow *window) {
+    uint16_t size = IHS_SessionPacketsWindowSize(window);
+    if (size == 0) {
+        return false;
+    }
+    assert(window->head.pos >= 0);
+    const IHS_SessionWindowItem *head = &window->data[window->head.pos % window->capacity];
+    if (!FrameItemIsHead(head)) {
+        return false;
+    }
+    int packetsCount = 1 + head->header.fragmentId;
+    if (size < packetsCount) {
+        return false;
+    }
+    for (int i = window->head.pos, j = window->head.pos + packetsCount; i < j; i++) {
+        const IHS_SessionWindowItem *item = &window->data[i % window->capacity];
+        if (!FrameItemIsUsed(item)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void IHS_SessionPacketsWindowReset(IHS_SessionPacketsWindow *window) {
     for (int i = 0, j = window->capacity; i < j; i++) {
         if (!FrameItemIsUsed(&window->data[i])) {

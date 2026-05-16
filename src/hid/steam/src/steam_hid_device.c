@@ -34,6 +34,7 @@ static bool DeviceShouldSendLatestLocked(SteamHIDDevice *device, uint32_t now, c
 static bool DevicePacingActive(const SteamHIDDevice *device, uint32_t now);
 static uint32_t DevicePacingIntervalMs(const SteamHIDDevice *device, uint32_t now);
 static bool DeviceReportIsPaceableState(const uint8_t *report, size_t reportLen);
+static bool DeviceReportIsValidState(const uint8_t *report, size_t reportLen);
 static bool DeviceStateReportChangedSinceLastSend(const SteamHIDDevice *device,
                                                   const uint8_t *report, size_t reportLen);
 static void DeviceCountReportLocked(SteamHIDDevice *device, const uint8_t *report, size_t reportLen);
@@ -76,6 +77,8 @@ IHS_HIDDevice *SteamHIDDeviceCreate(SteamHIDProvider *provider, const SteamHIDCa
                    "open backend=hidapi path=%s remote=%s vid=%04x pid=%04x iface=%d",
                    candidate->backend_path, candidate->remote_path, candidate->vendor_id,
                    candidate->product_id, candidate->interface_number);
+    SteamHIDProviderDeviceOpened(provider);
+    device->countedActive = true;
     DeviceSendLizardOff(device, "open");
     return (IHS_HIDDevice *) device;
 }
@@ -109,6 +112,10 @@ static void DeviceClose(IHS_HIDDevice *device) {
     if (steam->handle != NULL) {
         SDL_hid_close(steam->handle);
         steam->handle = NULL;
+    }
+    if (steam->countedActive) {
+        SteamHIDProviderDeviceClosed(steam->provider);
+        steam->countedActive = false;
     }
 }
 
@@ -255,11 +262,15 @@ static int DeviceRequestFullReport(IHS_HIDDevice *device) {
     size_t latestAnyLen;
     size_t latestStateLen;
     uint8_t latestAnyFirst;
+    uint8_t latestStateFirst;
+    bool stateValid;
     IHS_HIDDeviceLock(device);
     latestAnyLen = steam->latestReportLen;
     latestStateLen = steam->latestStateReportLen;
     latestAnyFirst = latestAnyLen > 0 ? steam->latestReport[0] : 0;
-    if (steam->latestStateReportLen > 0) {
+    latestStateFirst = latestStateLen > 0 ? steam->latestStateReport[0] : 0;
+    stateValid = DeviceReportIsValidState(steam->latestStateReport, steam->latestStateReportLen);
+    if (stateValid) {
         queued = DeviceQueueReportLocked(steam, steam->latestStateReport, steam->latestStateReportLen);
         queuedState = queued;
     } else if (steam->latestReportLen > 0) {
@@ -267,8 +278,9 @@ static int DeviceRequestFullReport(IHS_HIDDevice *device) {
     }
     IHS_HIDDeviceUnlock(device);
     IHS_HIDDeviceLog(device, IHS_LogLevelInfo, "SteamHID",
-                     "request full state_len=%zu latest_any_len=%zu latest_any_first=%02x queued=%d queued_state=%d",
-                     latestStateLen, latestAnyLen, latestAnyFirst, queued ? 1 : 0, queuedState ? 1 : 0);
+                     "request full state_len=%zu state_first=%02x state_valid=%d latest_any_len=%zu latest_any_first=%02x queued=%d queued_state=%d",
+                     latestStateLen, latestStateFirst, stateValid ? 1 : 0,
+                     latestAnyLen, latestAnyFirst, queued ? 1 : 0, queuedState ? 1 : 0);
     return 0;
 }
 
@@ -443,7 +455,11 @@ static uint32_t DevicePacingIntervalMs(const SteamHIDDevice *device, uint32_t no
 }
 
 static bool DeviceReportIsPaceableState(const uint8_t *report, size_t reportLen) {
-    return reportLen == 54 && report[0] == STEAM_TRITON_INPUT_CONTROLLER_STATE;
+    return DeviceReportIsValidState(report, reportLen);
+}
+
+static bool DeviceReportIsValidState(const uint8_t *report, size_t reportLen) {
+    return report != NULL && reportLen == 54 && report[0] == STEAM_TRITON_INPUT_CONTROLLER_STATE;
 }
 
 static bool DeviceStateReportChangedSinceLastSend(const SteamHIDDevice *device,

@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define STEAM_HID_CONNECTED_COUNT_CACHE_MS 1000u
+
 static IHS_HIDProvider *ProviderAlloc(const IHS_HIDProviderClass *cls);
 static void ProviderFree(IHS_HIDProvider *provider);
 static bool ProviderSupportsDevice(IHS_HIDProvider *provider, const char *path);
@@ -47,20 +49,61 @@ size_t IHS_HIDProviderSteamConnectedCount(IHS_HIDProvider *provider) {
     if (provider == NULL) {
         return 0;
     }
-    IHS_Enumeration *enumeration = SteamHIDEnumerate((SteamHIDProvider *) provider);
-    size_t count = IHS_EnumerationCount(enumeration);
-    IHS_EnumerationFree(enumeration);
+    SteamHIDProvider *steam = (SteamHIDProvider *) provider;
+    uint32_t now = SDL_GetTicks();
+    const char *source = "cached";
+    size_t count;
+    bool shouldLog;
+
+    IHS_MutexLock(steam->lock);
+    if (steam->activeOpenCount > 0) {
+        count = steam->activeOpenCount;
+        source = "active";
+    } else if (steam->cachedConnectedCountValid &&
+               (uint32_t) (now - steam->connectedCacheTick) < STEAM_HID_CONNECTED_COUNT_CACHE_MS) {
+        count = steam->cachedConnectedCount;
+    } else {
+        IHS_MutexUnlock(steam->lock);
+        IHS_Enumeration *enumeration = SteamHIDEnumerateNoProbe(steam);
+        count = IHS_EnumerationCount(enumeration);
+        IHS_EnumerationFree(enumeration);
+        IHS_MutexLock(steam->lock);
+        steam->cachedConnectedCount = count;
+        steam->cachedConnectedCountValid = true;
+        steam->connectedCacheTick = now;
+        source = "enumerate_no_probe";
+    }
+    shouldLog = provider->manager != NULL &&
+                (steam->lastConnectedCountLogTick == 0 ||
+                 (uint32_t) (now - steam->lastConnectedCountLogTick) >= STEAM_HID_CONNECTED_COUNT_CACHE_MS);
+    if (shouldLog) {
+        steam->lastConnectedCountLogTick = now;
+    }
+    size_t activeCount = steam->activeOpenCount;
+    IHS_MutexUnlock(steam->lock);
+
+    if (shouldLog) {
+        IHS_SessionLog(IHS_HIDProviderGetSession(provider), IHS_LogLevelInfo, "SteamHID",
+                       "connected count source=%s count=%zu active_open_count=%zu",
+                       source, count, activeCount);
+    }
     return count;
 }
 
 static IHS_HIDProvider *ProviderAlloc(const IHS_HIDProviderClass *cls) {
     SteamHIDProvider *provider = calloc(1, sizeof(SteamHIDProvider));
     provider->base.cls = cls;
+    provider->lock = IHS_MutexCreate();
     return (IHS_HIDProvider *) provider;
 }
 
 static void ProviderFree(IHS_HIDProvider *provider) {
-    free(provider);
+    SteamHIDProvider *steam = (SteamHIDProvider *) provider;
+    if (steam->lock != NULL) {
+        IHS_MutexDestroy(steam->lock);
+        steam->lock = NULL;
+    }
+    free(steam);
 }
 
 static bool ProviderSupportsDevice(IHS_HIDProvider *provider, const char *path) {
@@ -116,6 +159,32 @@ static bool ProviderFindCandidate(SteamHIDProvider *provider, const char *remote
     }
     IHS_EnumerationFree(enumeration);
     return found;
+}
+
+void SteamHIDProviderDeviceOpened(SteamHIDProvider *provider) {
+    if (provider == NULL) {
+        return;
+    }
+    IHS_MutexLock(provider->lock);
+    provider->activeOpenCount++;
+    provider->cachedConnectedCount = provider->activeOpenCount;
+    provider->cachedConnectedCountValid = true;
+    provider->connectedCacheTick = SDL_GetTicks();
+    IHS_MutexUnlock(provider->lock);
+}
+
+void SteamHIDProviderDeviceClosed(SteamHIDProvider *provider) {
+    if (provider == NULL) {
+        return;
+    }
+    IHS_MutexLock(provider->lock);
+    if (provider->activeOpenCount > 0) {
+        provider->activeOpenCount--;
+    }
+    provider->cachedConnectedCount = provider->activeOpenCount;
+    provider->cachedConnectedCountValid = true;
+    provider->connectedCacheTick = SDL_GetTicks();
+    IHS_MutexUnlock(provider->lock);
 }
 
 void SteamHIDCopyWide(char *dest, size_t destLen, const wchar_t *src) {

@@ -35,6 +35,9 @@
 
 #define DISCARD_DIFF IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(200)
 #define LEADING_FRAGMENT_LOST_THROTTLE_MS 1000u
+#define VIDEO_WINDOW_HIGH_WATERMARK 1536u
+#define VIDEO_WINDOW_HIGH_WATERMARK_MS 150u
+#define VIDEO_WINDOW_HIGH_WATERMARK_LOST_THROTTLE_MS 1000u
 
 static void DataThreadWorker(IHS_SessionChannelData *channel);
 
@@ -60,7 +63,11 @@ void IHS_SessionChannelDataInit(IHS_SessionChannel *channel, uint16_t windowCapa
     dataCh->interrupted = false;
     dataCh->overflowCount = 0;
     dataCh->droppedLeadingFragments = 0;
+    dataCh->highWatermarkResets = 0;
+    dataCh->dataLostRequests = 0;
     dataCh->lastLeadingFragmentLostMs = 0;
+    dataCh->lastHighWatermarkLostMs = 0;
+    dataCh->firstUnpollableWindowMs = 0;
     dataCh->firstPacketWallMs = 0;
     char threadName[16];
     snprintf(threadName, 16, "IHS%s", DataChannelName(channel->type));
@@ -91,6 +98,8 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
         dataCh->firstPacketWallMs = now;
     }
     const uint16_t windowSizeBefore = IHS_SessionPacketsWindowSize(dataCh->window);
+    bool requestLost = false;
+    const char *requestLostReason = NULL;
     if (windowSizeBefore == 0) {
         if (type == IHS_SessionPacketTypeUnreliableFrag) {
             dataCh->droppedLeadingFragments++;
@@ -100,20 +109,21 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
                                DataChannelName(channel->type), packet->header.packetId, packet->header.fragmentId,
                                dataCh->droppedLeadingFragments, now - dataCh->firstPacketWallMs);
             }
-            bool requestLost = false;
             if (channel->type == IHS_SessionChannelTypeDataVideo &&
                 (dataCh->lastLeadingFragmentLostMs == 0 ||
                  now - dataCh->lastLeadingFragmentLostMs >= LEADING_FRAGMENT_LOST_THROTTLE_MS)) {
                 dataCh->lastLeadingFragmentLostMs = now;
                 requestLost = true;
+                requestLostReason = "leading_fragment";
             }
             IHS_MutexUnlock(dataCh->windowLock);
             if (requestLost) {
-                IHS_SessionChannelDataLost(channel);
+                IHS_SessionChannelDataLostWithReason(channel, requestLostReason);
             }
             return;
         }
         IHS_SessionPacketsWindowReset(dataCh->window);
+        dataCh->firstUnpollableWindowMs = 0;
     }
     if (!IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
         uint16_t windowAvailable = IHS_SessionPacketsWindowAvailable(dataCh->window);
@@ -127,19 +137,72 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
                            now - dataCh->firstPacketWallMs);
         }
         IHS_SessionPacketsWindowReset(dataCh->window);
+        dataCh->firstUnpollableWindowMs = 0;
         if (type == IHS_SessionPacketTypeUnreliable) {
             IHS_SessionPacketsWindowAdd(dataCh->window, packet);
         }
-        IHS_SessionChannelDataLost(channel);
+        requestLost = true;
+        requestLostReason = "window_overflow";
+    } else if (channel->type == IHS_SessionChannelTypeDataVideo) {
+        uint16_t windowSize = IHS_SessionPacketsWindowSize(dataCh->window);
+        uint16_t windowAvailable = IHS_SessionPacketsWindowAvailable(dataCh->window);
+        bool hasFrame = IHS_SessionPacketsWindowHasFrame(dataCh->window);
+        if (hasFrame || windowSize == 0) {
+            dataCh->firstUnpollableWindowMs = 0;
+        } else {
+            if (dataCh->firstUnpollableWindowMs == 0) {
+                dataCh->firstUnpollableWindowMs = now;
+            }
+            const uint64_t sinceUnpollable = now - dataCh->firstUnpollableWindowMs;
+            if (windowSize >= VIDEO_WINDOW_HIGH_WATERMARK &&
+                sinceUnpollable >= VIDEO_WINDOW_HIGH_WATERMARK_MS &&
+                (dataCh->lastHighWatermarkLostMs == 0 ||
+                 now - dataCh->lastHighWatermarkLostMs >= VIDEO_WINDOW_HIGH_WATERMARK_LOST_THROTTLE_MS)) {
+                dataCh->highWatermarkResets++;
+                dataCh->lastHighWatermarkLostMs = now;
+                if (dataCh->highWatermarkResets <= 8 || dataCh->highWatermarkResets % 100 == 0) {
+                    IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data",
+                                   "%s channel high-watermark reset/request keyframe packetId=%u fragmentId=%d type=%u size=%u available=%u total=%u since_start_ms=%" PRIu64 " since_unpollable_ms=%" PRIu64,
+                                   DataChannelName(channel->type), packet->header.packetId, packet->header.fragmentId,
+                                   packet->header.type, windowSize, windowAvailable, dataCh->highWatermarkResets,
+                                   now - dataCh->firstPacketWallMs, sinceUnpollable);
+                }
+                IHS_SessionPacketsWindowReset(dataCh->window);
+                dataCh->firstUnpollableWindowMs = 0;
+                requestLost = true;
+                requestLostReason = "window_high_watermark";
+            }
+        }
     }
     IHS_CondSignal(dataCh->windowCond);
     IHS_MutexUnlock(dataCh->windowLock);
+    if (requestLost) {
+        IHS_SessionChannelDataLostWithReason(channel, requestLostReason);
+    }
     dataCh->lastPacketTimestamp = packet->header.sendTimestamp;
 }
 
 void IHS_SessionChannelDataLost(IHS_SessionChannel *channel) {
+    IHS_SessionChannelDataLostWithReason(channel, "unspecified");
+}
+
+void IHS_SessionChannelDataLostWithReason(IHS_SessionChannel *channel, const char *reason) {
+    IHS_SessionChannelData *dataCh = (IHS_SessionChannelData *) channel;
     CStreamDataLostMsg message = CSTREAM_DATA_LOST_MSG__INIT;
     IHS_SessionPacket packet;
+    uint32_t total;
+    uint64_t sinceStart;
+    if (reason == NULL) {
+        reason = "unspecified";
+    }
+    IHS_MutexLock(dataCh->lock);
+    dataCh->dataLostRequests++;
+    total = dataCh->dataLostRequests;
+    sinceStart = dataCh->firstPacketWallMs > 0 ? IHS_TimerNow() - dataCh->firstPacketWallMs : 0;
+    IHS_MutexUnlock(dataCh->lock);
+    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "Data",
+                   "%s channel request keyframe/data lost reason=%s total=%u since_start_ms=%" PRIu64,
+                   DataChannelName(channel->type), reason, total, sinceStart);
     IHS_SessionChannelInitializePacket(channel, &packet, IHS_SessionPacketTypeUnreliable, true, IHS_PACKET_ID_NEXT);
     IHS_BufferAppendUInt8(&packet.body, k_EStreamDataLost);
     IHS_BufferAppendMessage(&packet.body, (const ProtobufCMessage *) &message);

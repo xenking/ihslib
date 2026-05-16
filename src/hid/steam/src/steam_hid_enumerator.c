@@ -12,6 +12,7 @@
 typedef struct SteamHIDEnumeration {
     IHS_Enumeration base;
     SteamHIDProvider *provider;
+    bool probe;
     SteamHIDCandidate candidates[STEAM_HID_MAX_CANDIDATES];
     size_t count;
     size_t index;
@@ -21,6 +22,11 @@ typedef struct SteamHIDEnumeration {
         char serial[STEAM_HID_MAX_STRING];
     } temp;
 } SteamHIDEnumeration;
+
+typedef struct SteamHIDEnumerationConfig {
+    SteamHIDProvider *provider;
+    bool probe;
+} SteamHIDEnumerationConfig;
 
 static IHS_Enumeration *EnumerationAlloc(const IHS_EnumerationClass *cls, void *arg);
 static void EnumerationFree(IHS_Enumeration *enumeration);
@@ -43,7 +49,19 @@ static const IHS_EnumerationClass EnumerationClass = {
 };
 
 IHS_Enumeration *SteamHIDEnumerate(SteamHIDProvider *provider) {
-    return IHS_EnumerationCreate(&EnumerationClass, provider);
+    SteamHIDEnumerationConfig config = {
+            .provider = provider,
+            .probe = true,
+    };
+    return IHS_EnumerationCreate(&EnumerationClass, &config);
+}
+
+IHS_Enumeration *SteamHIDEnumerateNoProbe(SteamHIDProvider *provider) {
+    SteamHIDEnumerationConfig config = {
+            .provider = provider,
+            .probe = false,
+    };
+    return IHS_EnumerationCreate(&EnumerationClass, &config);
 }
 
 bool SteamHIDEnumerationGetInfo(IHS_Enumeration *enumeration, IHS_HIDDeviceInfo *info) {
@@ -72,9 +90,11 @@ bool SteamHIDEnumerationGetInfo(IHS_Enumeration *enumeration, IHS_HIDDeviceInfo 
 }
 
 static IHS_Enumeration *EnumerationAlloc(const IHS_EnumerationClass *cls, void *arg) {
+    const SteamHIDEnumerationConfig *config = arg;
     SteamHIDEnumeration *enumeration = calloc(1, sizeof(SteamHIDEnumeration));
     enumeration->base.cls = cls;
-    enumeration->provider = arg;
+    enumeration->provider = config != NULL ? config->provider : NULL;
+    enumeration->probe = config == NULL || config->probe;
     EnumerationBuild(enumeration);
     EnumerationReset((IHS_Enumeration *) enumeration);
     return (IHS_Enumeration *) enumeration;
@@ -130,7 +150,7 @@ static void EnumerationBuild(SteamHIDEnumeration *enumeration) {
         if (!candidate.allowed || acceptedCount >= STEAM_HID_MAX_CANDIDATES) {
             continue;
         }
-        if (SteamHIDProbeCandidate(&candidate, NULL, NULL) && selected < 0) {
+        if (enumeration->probe && SteamHIDProbeCandidate(&candidate, NULL, NULL) && selected < 0) {
             selected = (int) acceptedCount;
         }
         accepted[acceptedCount++] = candidate;
