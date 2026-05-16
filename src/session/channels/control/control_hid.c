@@ -33,6 +33,7 @@
 #include "hid/provider.h"
 
 #include "ihs_enumeration.h"
+#include "ihs_thread.h"
 #include "ihs_timer.h"
 
 #include <stdbool.h>
@@ -52,6 +53,8 @@ typedef struct HIDTelemetry {
 } HIDTelemetry;
 
 static HIDTelemetry HIDTelemetryState;
+static IHS_Mutex *HIDTelemetryLock;
+static IHS_Session *HIDTelemetrySession;
 
 static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manager, const CHIDMessageToRemote *message);
 
@@ -102,16 +105,27 @@ static bool HIDDebugFlagEnabled(const char *envName, const char *path);
 static void HIDTelemetryRecordSend(IHS_SessionChannel *channel, const CHIDMessageFromRemote *message,
                                    size_t messageSize);
 
-static void HIDTelemetryMaybeLog(IHS_SessionChannel *channel);
+static void HIDTelemetryRecordReceive(IHS_SessionChannel *channel, const CHIDMessageToRemote *message);
+
+static IHS_Mutex *HIDTelemetryGetLock(void);
+
+static void HIDTelemetryResetLocked(IHS_SessionChannel *channel, uint64_t now);
+
+static void HIDTelemetryEnsureSessionLocked(IHS_SessionChannel *channel, uint64_t now);
+
+static void HIDTelemetryMaybeLogLocked(IHS_SessionChannel *channel, uint64_t now);
+
+void IHS_SessionChannelControlResetHIDTelemetry(IHS_SessionChannel *channel) {
+    const uint64_t now = IHS_TimerNow();
+    IHS_Mutex *lock = HIDTelemetryGetLock();
+    IHS_MutexLock(lock);
+    HIDTelemetryResetLocked(channel, now);
+    IHS_MutexUnlock(lock);
+}
 
 void IHS_SessionChannelControlOnHIDMsg(IHS_SessionChannel *channel, const CHIDMessageToRemote *message) {
     IHS_HIDManager *manager = channel->session->hidManager;
-    if (message->command_case == CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_SEND_FEATURE_REPORT) {
-        HIDTelemetryState.featureSendRequests++;
-    } else if (message->command_case == CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_GET_FEATURE_REPORT) {
-        HIDTelemetryState.featureGetRequests++;
-    }
-    HIDTelemetryMaybeLog(channel);
+    HIDTelemetryRecordReceive(channel, message);
     switch (message->command_case) {
         case CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_OPEN: {
             HandleDeviceOpen(channel, manager, message);
@@ -183,6 +197,10 @@ bool IHS_SessionChannelControlSendHIDMsg(IHS_SessionChannel *channel, const CHID
 
 static void HIDTelemetryRecordSend(IHS_SessionChannel *channel, const CHIDMessageFromRemote *message,
                                    size_t messageSize) {
+    const uint64_t now = IHS_TimerNow();
+    IHS_Mutex *lock = HIDTelemetryGetLock();
+    IHS_MutexLock(lock);
+    HIDTelemetryEnsureSessionLocked(channel, now);
     HIDTelemetryState.messages++;
     HIDTelemetryState.bytes += messageSize;
     switch (message->command_case) {
@@ -195,11 +213,47 @@ static void HIDTelemetryRecordSend(IHS_SessionChannel *channel, const CHIDMessag
         default:
             break;
     }
-    HIDTelemetryMaybeLog(channel);
+    HIDTelemetryMaybeLogLocked(channel, now);
+    IHS_MutexUnlock(lock);
 }
 
-static void HIDTelemetryMaybeLog(IHS_SessionChannel *channel) {
+static void HIDTelemetryRecordReceive(IHS_SessionChannel *channel, const CHIDMessageToRemote *message) {
     const uint64_t now = IHS_TimerNow();
+    IHS_Mutex *lock = HIDTelemetryGetLock();
+    IHS_MutexLock(lock);
+    HIDTelemetryEnsureSessionLocked(channel, now);
+    if (message->command_case == CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_SEND_FEATURE_REPORT) {
+        HIDTelemetryState.featureSendRequests++;
+    } else if (message->command_case == CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_GET_FEATURE_REPORT) {
+        HIDTelemetryState.featureGetRequests++;
+    }
+    HIDTelemetryMaybeLogLocked(channel, now);
+    IHS_MutexUnlock(lock);
+}
+
+static IHS_Mutex *HIDTelemetryGetLock(void) {
+    if (HIDTelemetryLock == NULL) {
+        HIDTelemetryLock = IHS_MutexCreate();
+    }
+    return HIDTelemetryLock;
+}
+
+static void HIDTelemetryResetLocked(IHS_SessionChannel *channel, uint64_t now) {
+    memset(&HIDTelemetryState, 0, sizeof(HIDTelemetryState));
+    HIDTelemetryState.lastTick = now;
+    HIDTelemetrySession = channel->session;
+    IHS_SessionLog(channel->session, IHS_LogLevelDebug, "HID",
+                   "RemoteHID telemetry reset for session=%p", (void *) channel->session);
+}
+
+static void HIDTelemetryEnsureSessionLocked(IHS_SessionChannel *channel, uint64_t now) {
+    if (HIDTelemetrySession == channel->session) {
+        return;
+    }
+    HIDTelemetryResetLocked(channel, now);
+}
+
+static void HIDTelemetryMaybeLogLocked(IHS_SessionChannel *channel, uint64_t now) {
     if (HIDTelemetryState.lastTick == 0) {
         HIDTelemetryState.lastTick = now;
         return;

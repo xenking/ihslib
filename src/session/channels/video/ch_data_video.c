@@ -52,7 +52,9 @@ typedef struct IHS_SessionChannelVideo {
         uint16_t frameCounter;
         uint64_t waitingKeyFrame;
         uint64_t lastDecoderKeyFrameRequest;
+        uint64_t videoStartMs;
         bool synced;
+        bool requestedInitialKeyFrame;
         bool frameStarted;
         bool frameFinished;
     } states;
@@ -141,7 +143,9 @@ static void ChannelVideoInit(IHS_SessionChannel *channel, const void *config) {
     videoCh->states.expectedSequence = 0;
     videoCh->states.waitingKeyFrame = 0;
     videoCh->states.lastDecoderKeyFrameRequest = 0;
+    videoCh->states.videoStartMs = 0;
     videoCh->states.synced = false;
+    videoCh->states.requestedInitialKeyFrame = false;
     videoCh->states.frameStarted = false;
     videoCh->states.frameFinished = false;
     if (message->has_codec_data && message->codec_data.len > 0 && message->codec_data.data != NULL) {
@@ -174,6 +178,17 @@ static bool DataStart(IHS_SessionChannel *channel) {
     if (callbacks->start(session, &videoCh->config, session->callbackContexts.video) != 0) {
         return false;
     }
+    IHS_MutexLock(videoCh->stateMutex);
+    videoCh->states.videoStartMs = IHS_TimerNow();
+    videoCh->states.waitingKeyFrame = videoCh->states.videoStartMs;
+    videoCh->states.synced = false;
+    videoCh->states.requestedInitialKeyFrame = true;
+    IHS_MutexUnlock(videoCh->stateMutex);
+
+    IHS_SessionLog(session, IHS_LogLevelWarn, "Video",
+                   "Startup keyframe preflight; request initial keyframe since_video_start_ms=0");
+    IHS_SessionChannelDataLost(channel);
+
     CVideoDecoderInfoMsg message = CVIDEO_DECODER_INFO_MSG__INIT;
     message.info = "Marvell hardware decoding";
     PROTOBUF_C_SET_VALUE(message, threads, 1);
@@ -196,12 +211,21 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
         videoCh->states.waitingKeyFrame = 0;
         videoCh->states.expectedSequence = vhead.sequence;
         videoCh->states.synced = true;
+        videoCh->states.requestedInitialKeyFrame = true;
         IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Video", "Coming keyframe");
     }
 
     if (!videoCh->states.synced) {
         const uint64_t now = IHS_TimerNow();
-        if (videoCh->states.waitingKeyFrame == 0 ||
+        if (!videoCh->states.requestedInitialKeyFrame) {
+            const uint64_t sinceStart = videoCh->states.videoStartMs > 0 ? now - videoCh->states.videoStartMs : 0;
+            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
+                           "Startup waiting for keyframe; request initial keyframe sequence=%u since_video_start_ms=%llu",
+                           vhead.sequence, (unsigned long long) sinceStart);
+            IHS_SessionChannelDataLost(channel);
+            videoCh->states.requestedInitialKeyFrame = true;
+            videoCh->states.waitingKeyFrame = now;
+        } else if (videoCh->states.waitingKeyFrame == 0 ||
             now - videoCh->states.waitingKeyFrame >= VIDEO_KEYFRAME_REREQUEST_MS) {
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
                            "Drop video frame before keyframe sequence=%u, request keyframe", vhead.sequence);

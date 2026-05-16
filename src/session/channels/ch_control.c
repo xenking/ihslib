@@ -136,6 +136,7 @@ static void OnControlInit(IHS_SessionChannel *channel, const void *data) {
     IHS_UNUSED(data);
     IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
     control->framePacketWindow = IHS_SessionPacketsWindowCreate(128);
+    IHS_SessionChannelControlResetHIDTelemetry(channel);
 }
 
 static void OnControlDeinit(IHS_SessionChannel *channel) {

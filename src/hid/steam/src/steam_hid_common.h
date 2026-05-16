@@ -55,6 +55,8 @@ typedef struct SteamHIDDevice {
     size_t remoteReportLength;
     uint8_t latestReport[STEAM_HID_MAX_REPORT];
     size_t latestReportLen;
+    uint8_t latestStateReport[STEAM_HID_MAX_REPORT];
+    size_t latestStateReportLen;
     uint8_t lastSentStateReport[STEAM_HID_MAX_REPORT];
     size_t lastSentStateReportLen;
     bool lastSentStateReportValid;

@@ -75,4 +75,6 @@ void IHS_SessionChannelControlStopHeartbeat(IHS_SessionChannel *channel);
 
 void IHS_SessionChannelControlOnHIDMsg(IHS_SessionChannel *channel, const CHIDMessageToRemote *message);
 
+void IHS_SessionChannelControlResetHIDTelemetry(IHS_SessionChannel *channel);
+
 bool IHS_SessionChannelControlSendHIDMsg(IHS_SessionChannel *channel, const CHIDMessageFromRemote *message);

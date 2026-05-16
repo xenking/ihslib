@@ -43,6 +43,16 @@ bool IHS_HIDProviderSteamSuppressesSDLDevice(uint16_t vendorId, uint16_t product
     return vendorId == STEAM_HID_VENDOR_VALVE && SteamTritonProduct(productId);
 }
 
+size_t IHS_HIDProviderSteamConnectedCount(IHS_HIDProvider *provider) {
+    if (provider == NULL) {
+        return 0;
+    }
+    IHS_Enumeration *enumeration = SteamHIDEnumerate((SteamHIDProvider *) provider);
+    size_t count = IHS_EnumerationCount(enumeration);
+    IHS_EnumerationFree(enumeration);
+    return count;
+}
+
 static IHS_HIDProvider *ProviderAlloc(const IHS_HIDProviderClass *cls) {
     SteamHIDProvider *provider = calloc(1, sizeof(SteamHIDProvider));
     provider->base.cls = cls;

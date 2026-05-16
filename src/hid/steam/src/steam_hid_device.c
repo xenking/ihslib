@@ -215,6 +215,7 @@ static int DeviceStartInputReports(IHS_HIDDevice *device, size_t length) {
     steam->inputStarted = true;
     steam->hostOutputSeen = false;
     steam->latestReportLen = 0;
+    steam->latestStateReportLen = 0;
     steam->lastSentStateReportLen = 0;
     steam->lastSentStateReportValid = false;
     steam->firstReportLogged = false;
@@ -250,13 +251,24 @@ static int DeviceStartInputReports(IHS_HIDDevice *device, size_t length) {
 static int DeviceRequestFullReport(IHS_HIDDevice *device) {
     SteamHIDDevice *steam = (SteamHIDDevice *) device;
     bool queued = false;
+    bool queuedState = false;
+    size_t latestAnyLen;
+    size_t latestStateLen;
+    uint8_t latestAnyFirst;
     IHS_HIDDeviceLock(device);
-    if (steam->latestReportLen > 0) {
+    latestAnyLen = steam->latestReportLen;
+    latestStateLen = steam->latestStateReportLen;
+    latestAnyFirst = latestAnyLen > 0 ? steam->latestReport[0] : 0;
+    if (steam->latestStateReportLen > 0) {
+        queued = DeviceQueueReportLocked(steam, steam->latestStateReport, steam->latestStateReportLen);
+        queuedState = queued;
+    } else if (steam->latestReportLen > 0) {
         queued = DeviceQueueReportLocked(steam, steam->latestReport, steam->latestReportLen);
     }
     IHS_HIDDeviceUnlock(device);
     IHS_HIDDeviceLog(device, IHS_LogLevelInfo, "SteamHID",
-                     "request full latest_len=%zu queued=%d", steam->latestReportLen, queued ? 1 : 0);
+                     "request full state_len=%zu latest_any_len=%zu latest_any_first=%02x queued=%d queued_state=%d",
+                     latestStateLen, latestAnyLen, latestAnyFirst, queued ? 1 : 0, queuedState ? 1 : 0);
     return 0;
 }
 
@@ -334,11 +346,20 @@ static int DeviceSendLizardOff(SteamHIDDevice *device, const char *reason) {
 }
 
 static void DeviceCopyReport(SteamHIDDevice *device, const uint8_t *report, size_t reportLen) {
-    if (reportLen > sizeof(device->latestReport)) {
-        reportLen = sizeof(device->latestReport);
+    size_t copyLen = reportLen;
+    if (copyLen > sizeof(device->latestReport)) {
+        copyLen = sizeof(device->latestReport);
     }
-    memcpy(device->latestReport, report, reportLen);
-    device->latestReportLen = reportLen;
+    memcpy(device->latestReport, report, copyLen);
+    device->latestReportLen = copyLen;
+    if (DeviceReportIsPaceableState(report, reportLen)) {
+        size_t stateLen = reportLen;
+        if (stateLen > sizeof(device->latestStateReport)) {
+            stateLen = sizeof(device->latestStateReport);
+        }
+        memcpy(device->latestStateReport, report, stateLen);
+        device->latestStateReportLen = stateLen;
+    }
 }
 
 static bool DeviceQueueReportLocked(SteamHIDDevice *device, const uint8_t *report, size_t reportLen) {
