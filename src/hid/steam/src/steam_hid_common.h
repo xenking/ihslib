@@ -17,6 +17,9 @@
 #define STEAM_HID_MAX_STRING 128
 #define STEAM_HID_MAX_REPORT 256
 #define STEAM_HID_LIZARD_REFRESH_MS 3000u
+#define STEAM_HID_DEFAULT_STARTUP_HZ 60u
+#define STEAM_HID_DEFAULT_STEADY_HZ 0u
+#define STEAM_HID_DEFAULT_STARTUP_MS 8000u
 
 struct SteamHIDProvider;
 
@@ -48,13 +51,40 @@ typedef struct SteamHIDDevice {
     IHS_Thread *readThread;
     bool running;
     bool inputStarted;
+    bool hostOutputSeen;
     size_t remoteReportLength;
     uint8_t latestReport[STEAM_HID_MAX_REPORT];
     size_t latestReportLen;
-    uint32_t firstReportLogged;
-    uint32_t reportCount;
-    uint32_t lastRateTick;
+    uint8_t lastSentStateReport[STEAM_HID_MAX_REPORT];
+    size_t lastSentStateReportLen;
+    bool lastSentStateReportValid;
+    bool firstReportLogged;
+    bool firstPacedReportSent;
+    bool immediateMode;
+    uint32_t startupHz;
+    uint32_t steadyHz;
+    uint32_t startupMs;
+    uint32_t rawReportsThisSec;
+    uint32_t rawStateReportsThisSec;
+    uint32_t rawNonStateReportsThisSec;
+    uint32_t remoteReportsThisSec;
+    uint32_t remoteStateReportsThisSec;
+    uint32_t remoteNonStateReportsThisSec;
+    uint32_t droppedByPacingThisSec;
+    uint32_t typeStateThisSec;
+    uint32_t typeBatteryThisSec;
+    uint32_t typeBleStateThisSec;
+    uint32_t typeWirelessXThisSec;
+    uint32_t typeWirelessThisSec;
+    uint32_t typeOtherThisSec;
+    uint32_t lastTelemetryTick;
+    uint32_t lastSendTick;
+    uint32_t startInputReportsTick;
     uint32_t lastLizardTick;
+    uint32_t featureSendCount;
+    uint32_t featureGetCount;
+    uint32_t featureSendFailCount;
+    uint32_t featureGetFailCount;
 } SteamHIDDevice;
 
 typedef struct SteamHIDProvider {

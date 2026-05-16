@@ -23,15 +23,18 @@
  *
  */
 
+#include <inttypes.h>
 #include <stdio.h>
 
 #include "ch_data.h"
 #include "endianness.h"
+#include "ihs_timer.h"
 #include "session/session_pri.h"
 
 #include "ihs_buffer_ext.h"
 
 #define DISCARD_DIFF IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(200)
+#define LEADING_FRAGMENT_LOST_THROTTLE_MS 1000u
 
 static void DataThreadWorker(IHS_SessionChannelData *channel);
 
@@ -55,6 +58,10 @@ void IHS_SessionChannelDataInit(IHS_SessionChannel *channel, uint16_t windowCapa
     dataCh->windowCond = IHS_CondCreate();
     dataCh->window = IHS_SessionPacketsWindowCreate(windowCapacity);
     dataCh->interrupted = false;
+    dataCh->overflowCount = 0;
+    dataCh->droppedLeadingFragments = 0;
+    dataCh->lastLeadingFragmentLostMs = 0;
+    dataCh->firstPacketWallMs = 0;
     char threadName[16];
     snprintf(threadName, 16, "IHS%s", DataChannelName(channel->type));
     dataCh->worker = IHS_ThreadCreate((IHS_ThreadFunction *) DataThreadWorker, threadName, dataCh);
@@ -79,15 +86,45 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
     IHS_SessionPacketType type = packet->header.type;
     assert(type == IHS_SessionPacketTypeUnreliable || type == IHS_SessionPacketTypeUnreliableFrag);
     IHS_MutexLock(dataCh->windowLock);
+    const uint64_t now = IHS_TimerNow();
+    if (dataCh->firstPacketWallMs == 0) {
+        dataCh->firstPacketWallMs = now;
+    }
+    const uint16_t windowSizeBefore = IHS_SessionPacketsWindowSize(dataCh->window);
+    if (windowSizeBefore == 0) {
+        if (type == IHS_SessionPacketTypeUnreliableFrag) {
+            dataCh->droppedLeadingFragments++;
+            if (dataCh->droppedLeadingFragments <= 8 || dataCh->droppedLeadingFragments % 100 == 0) {
+                IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data",
+                               "%s channel drop leading fragment packetId=%u fragmentId=%d total=%u since_start_ms=%" PRIu64,
+                               DataChannelName(channel->type), packet->header.packetId, packet->header.fragmentId,
+                               dataCh->droppedLeadingFragments, now - dataCh->firstPacketWallMs);
+            }
+            bool requestLost = false;
+            if (channel->type == IHS_SessionChannelTypeDataVideo &&
+                (dataCh->lastLeadingFragmentLostMs == 0 ||
+                 now - dataCh->lastLeadingFragmentLostMs >= LEADING_FRAGMENT_LOST_THROTTLE_MS)) {
+                dataCh->lastLeadingFragmentLostMs = now;
+                requestLost = true;
+            }
+            IHS_MutexUnlock(dataCh->windowLock);
+            if (requestLost) {
+                IHS_SessionChannelDataLost(channel);
+            }
+            return;
+        }
+        IHS_SessionPacketsWindowReset(dataCh->window);
+    }
     if (!IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
         uint16_t windowAvailable = IHS_SessionPacketsWindowAvailable(dataCh->window);
         uint16_t windowSize = IHS_SessionPacketsWindowSize(dataCh->window);
         dataCh->overflowCount++;
         if (dataCh->overflowCount <= 8 || dataCh->overflowCount % 100 == 0) {
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data",
-                           "%s channel packet window overflow; reset/request keyframe packetId=%u fragmentId=%d type=%u size=%u available=%u total=%u",
+                           "%s channel packet window overflow; reset/request keyframe packetId=%u fragmentId=%d type=%u size=%u available=%u total=%u since_start_ms=%" PRIu64,
                            DataChannelName(channel->type), packet->header.packetId, packet->header.fragmentId,
-                           packet->header.type, windowSize, windowAvailable, dataCh->overflowCount);
+                           packet->header.type, windowSize, windowAvailable, dataCh->overflowCount,
+                           now - dataCh->firstPacketWallMs);
         }
         IHS_SessionPacketsWindowReset(dataCh->window);
         if (type == IHS_SessionPacketTypeUnreliable) {

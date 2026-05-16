@@ -33,11 +33,25 @@
 #include "hid/provider.h"
 
 #include "ihs_enumeration.h"
+#include "ihs_timer.h"
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+typedef struct HIDTelemetry {
+    uint64_t lastTick;
+    uint32_t messages;
+    size_t bytes;
+    uint32_t reports;
+    uint32_t responses;
+    uint32_t featureSendRequests;
+    uint32_t featureGetRequests;
+} HIDTelemetry;
+
+static HIDTelemetry HIDTelemetryState;
 
 static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manager, const CHIDMessageToRemote *message);
 
@@ -85,8 +99,19 @@ static bool IsValveTritonProduct(uint32_t productId);
 
 static bool HIDDebugFlagEnabled(const char *envName, const char *path);
 
+static void HIDTelemetryRecordSend(IHS_SessionChannel *channel, const CHIDMessageFromRemote *message,
+                                   size_t messageSize);
+
+static void HIDTelemetryMaybeLog(IHS_SessionChannel *channel);
+
 void IHS_SessionChannelControlOnHIDMsg(IHS_SessionChannel *channel, const CHIDMessageToRemote *message) {
     IHS_HIDManager *manager = channel->session->hidManager;
+    if (message->command_case == CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_SEND_FEATURE_REPORT) {
+        HIDTelemetryState.featureSendRequests++;
+    } else if (message->command_case == CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_GET_FEATURE_REPORT) {
+        HIDTelemetryState.featureGetRequests++;
+    }
+    HIDTelemetryMaybeLog(channel);
     switch (message->command_case) {
         case CHIDMESSAGE_TO_REMOTE__COMMAND_DEVICE_OPEN: {
             HandleDeviceOpen(channel, manager, message);
@@ -151,8 +176,49 @@ bool IHS_SessionChannelControlSendHIDMsg(IHS_SessionChannel *channel, const CHID
     chidmessage_from_remote__pack(message, wrapped.data.data);
     bool ret = IHS_SessionChannelControlSend(channel, k_EStreamControlRemoteHID, (const ProtobufCMessage *) &wrapped,
                                              IHS_PACKET_ID_NEXT);
+    HIDTelemetryRecordSend(channel, message, messageSize);
     free(wrapped.data.data);
     return ret;
+}
+
+static void HIDTelemetryRecordSend(IHS_SessionChannel *channel, const CHIDMessageFromRemote *message,
+                                   size_t messageSize) {
+    HIDTelemetryState.messages++;
+    HIDTelemetryState.bytes += messageSize;
+    switch (message->command_case) {
+        case CHIDMESSAGE_FROM_REMOTE__COMMAND_REPORTS:
+            HIDTelemetryState.reports++;
+            break;
+        case CHIDMESSAGE_FROM_REMOTE__COMMAND_RESPONSE:
+            HIDTelemetryState.responses++;
+            break;
+        default:
+            break;
+    }
+    HIDTelemetryMaybeLog(channel);
+}
+
+static void HIDTelemetryMaybeLog(IHS_SessionChannel *channel) {
+    const uint64_t now = IHS_TimerNow();
+    if (HIDTelemetryState.lastTick == 0) {
+        HIDTelemetryState.lastTick = now;
+        return;
+    }
+    if (now - HIDTelemetryState.lastTick < 1000) {
+        return;
+    }
+    IHS_SessionLog(channel->session, IHS_LogLevelInfo, "HID",
+                   "RemoteHID telemetry messages_per_sec=%u bytes_per_sec=%zu reports_per_sec=%u responses_per_sec=%u feature_send_requests_per_sec=%u feature_get_requests_per_sec=%u",
+                   HIDTelemetryState.messages, HIDTelemetryState.bytes, HIDTelemetryState.reports,
+                   HIDTelemetryState.responses, HIDTelemetryState.featureSendRequests,
+                   HIDTelemetryState.featureGetRequests);
+    HIDTelemetryState.lastTick = now;
+    HIDTelemetryState.messages = 0;
+    HIDTelemetryState.bytes = 0;
+    HIDTelemetryState.reports = 0;
+    HIDTelemetryState.responses = 0;
+    HIDTelemetryState.featureSendRequests = 0;
+    HIDTelemetryState.featureGetRequests = 0;
 }
 
 bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {

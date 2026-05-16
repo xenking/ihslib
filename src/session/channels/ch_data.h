@@ -50,6 +50,9 @@ typedef struct IHS_SessionChannelData {
 
     uint32_t lastPacketTimestamp;
     uint32_t overflowCount;
+    uint32_t droppedLeadingFragments;
+    uint64_t lastLeadingFragmentLostMs;
+    uint64_t firstPacketWallMs;
 } IHS_SessionChannelData;
 
 typedef struct IHS_SessionChannelDataClass {

@@ -40,6 +40,9 @@
 #include "frame_h264.h"
 #include "frame_hevc.h"
 
+#define VIDEO_DATA_WINDOW_CAPACITY 2048
+#define VIDEO_KEYFRAME_REREQUEST_MS 1000
+
 typedef struct IHS_SessionChannelVideo {
     IHS_SessionChannelData base;
     IHS_StreamVideoConfig config;
@@ -49,6 +52,7 @@ typedef struct IHS_SessionChannelVideo {
         uint16_t frameCounter;
         uint64_t waitingKeyFrame;
         uint64_t lastDecoderKeyFrameRequest;
+        bool synced;
         bool frameStarted;
         bool frameFinished;
     } states;
@@ -57,6 +61,7 @@ typedef struct IHS_SessionChannelVideo {
         IHS_VideoPartialFrames partial;
         IHS_Buffer buffer;
         IHS_StreamVideoFrameFlag flags;
+        uint32_t largeFrameWarnCount;
     } frame;
     IHS_TimerTask *statsTimer;
     IHS_Mutex *stateMutex;
@@ -133,6 +138,12 @@ static void ChannelVideoInit(IHS_SessionChannel *channel, const void *config) {
     videoCh->config.width = message->width;
     videoCh->config.height = message->height;
     videoCh->config.codec = (IHS_StreamVideoCodec) message->codec;
+    videoCh->states.expectedSequence = 0;
+    videoCh->states.waitingKeyFrame = 0;
+    videoCh->states.lastDecoderKeyFrameRequest = 0;
+    videoCh->states.synced = false;
+    videoCh->states.frameStarted = false;
+    videoCh->states.frameFinished = false;
     if (message->has_codec_data && message->codec_data.len > 0 && message->codec_data.data != NULL) {
         videoCh->config.codecDataLen = message->codec_data.len;
         videoCh->config.codecData = malloc(videoCh->config.codecDataLen);
@@ -141,7 +152,7 @@ static void ChannelVideoInit(IHS_SessionChannel *channel, const void *config) {
     videoCh->stateMutex = IHS_MutexCreate();
     IHS_BufferInit(&videoCh->frame.buffer, 128 * 1024/*128KB*/, 2048 * 1024/*2MB*/);
     IHS_VideoPartialFramesInit(&videoCh->frame.partial);
-    IHS_SessionChannelDataInit(channel, 2048);
+    IHS_SessionChannelDataInit(channel, VIDEO_DATA_WINDOW_CAPACITY);
 }
 
 static void ChannelVideoDeinit(IHS_SessionChannel *channel) {
@@ -184,24 +195,39 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
         DiscardPending(videoCh);
         videoCh->states.waitingKeyFrame = 0;
         videoCh->states.expectedSequence = vhead.sequence;
+        videoCh->states.synced = true;
         IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Video", "Coming keyframe");
     }
+
+    if (!videoCh->states.synced) {
+        const uint64_t now = IHS_TimerNow();
+        if (videoCh->states.waitingKeyFrame == 0 ||
+            now - videoCh->states.waitingKeyFrame >= VIDEO_KEYFRAME_REREQUEST_MS) {
+            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
+                           "Drop video frame before keyframe sequence=%u, request keyframe", vhead.sequence);
+            IHS_SessionChannelDataLost(channel);
+            videoCh->states.waitingKeyFrame = now;
+        }
+        goto unlock;
+    }
+
     if (videoCh->states.waitingKeyFrame > 0) {
-        // Wait for 200ms after requesting keyframe. Then request again.
-        uint64_t now = IHS_TimerNow();
-        if (now - videoCh->states.waitingKeyFrame >= 200) {
+        // Avoid startup/keyframe request storms while the webOS decoder is still warming up.
+        const uint64_t now = IHS_TimerNow();
+        if (now - videoCh->states.waitingKeyFrame >= VIDEO_KEYFRAME_REREQUEST_MS) {
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video", "Keyframe wait timeout, re-request keyframe");
             IHS_SessionChannelDataLost(channel);
-            videoCh->states.waitingKeyFrame = IHS_TimerNow();
+            videoCh->states.waitingKeyFrame = now;
         }
     } else if (vhead.sequence != videoCh->states.expectedSequence) {
-        if (videoCh->states.waitingKeyFrame == 0) {
-            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
-                           "Unexpected video frame sequence %u (expect %u), request keyframe", vhead.sequence,
-                           videoCh->states.expectedSequence);
-            IHS_SessionChannelDataLost(channel);
-            videoCh->states.waitingKeyFrame = IHS_TimerNow();
-        }
+        IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video",
+                       "Unexpected video frame sequence %u (expect %u), drop pending/request keyframe", vhead.sequence,
+                       videoCh->states.expectedSequence);
+        DiscardPending(videoCh);
+        videoCh->states.synced = false;
+        videoCh->states.waitingKeyFrame = IHS_TimerNow();
+        IHS_SessionChannelDataLost(channel);
+        goto unlock;
     }
     videoCh->states.expectedSequence = vhead.sequence + 1;
     videoCh->states.lastFrameId = header->id;
@@ -340,10 +366,18 @@ static void SubmitFrame(IHS_SessionChannel *channel, IHS_Buffer *data, IHS_Strea
     if (callbacks == NULL || callbacks->submit == NULL) {
         return;
     }
+    IHS_SessionChannelVideo *videoCh = (IHS_SessionChannelVideo *) channel;
+    if (data->maxCapacity > 0 && data->size * 10 >= data->maxCapacity * 9) {
+        videoCh->frame.largeFrameWarnCount++;
+        if (videoCh->frame.largeFrameWarnCount <= 8 || videoCh->frame.largeFrameWarnCount % 100 == 0) {
+            IHS_SessionLog(session, IHS_LogLevelWarn, "Video",
+                           "Frame buffer near limit size=%zu max=%zu total=%u",
+                           data->size, data->maxCapacity, videoCh->frame.largeFrameWarnCount);
+        }
+    }
     void *context = session->callbackContexts.video;
     IHS_StreamVideoSubmitResult result = callbacks->submit(session, data, flags, context);
     if (result == IHS_StreamVideoSubmitReportLost) {
-        IHS_SessionChannelVideo *videoCh = (IHS_SessionChannelVideo *) channel;
         const uint64_t now = IHS_TimerNow();
         if (videoCh->states.lastDecoderKeyFrameRequest == 0 ||
             now - videoCh->states.lastDecoderKeyFrameRequest >= 1000) {
